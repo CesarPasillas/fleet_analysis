@@ -6337,7 +6337,13 @@ if(bounds.length)map.fitBounds(L.latLngBounds(bounds),{padding:[30,30]});
                 <p className="subtitle">
                   Agrupa los viajes de este asset por ruta habitual (origen/destino, {routeAnomaliesData.total_route_groups}{' '}
                   rutas con suficiente historial) y compara cada viaje contra el número, ubicación, tipo, duración y
-                  secuencia de paradas típicos de esa ruta específica. <strong>Nota:</strong> el dataset no tiene
+                  secuencia de paradas de los <em>demás</em> viajes de esa ruta (el viaje evaluado no forma parte de
+                  su propia referencia; cantidades y duraciones se comparan con mediana y rango intercuartil).
+                  {routeAnomaliesData.trips_without_reference > 0 && (
+                    <> {routeAnomaliesData.trips_without_reference} viajes no se evaluaron porque su ruta tiene menos
+                    de {routeAnomaliesData.min_reference_trips} viajes de referencia.</>
+                  )}{' '}
+                  <strong>Nota:</strong> el dataset no tiene
                   driverId — esto es assetId + ruta, sin segmentación por conductor.
                 </p>
                 {routeAnomaliesData.alerts?.length > 0 ? (

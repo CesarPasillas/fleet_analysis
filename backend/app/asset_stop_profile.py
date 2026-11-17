@@ -107,6 +107,8 @@ def build_profile_from_stops(
             "pct_of_stops": round(len(durs) / total_stops * 100, 1),
             "avg_duration_minutes": round(float(arr.mean()), 1),
             "median_duration_minutes": round(float(arr.median()), 1),
+            "p25_duration_minutes": round(float(arr.quantile(0.25)), 1),
+            "p75_duration_minutes": round(float(arr.quantile(0.75)), 1),
             "std_duration_minutes": round(float(arr.std()) if len(arr) > 1 else 0.0, 1),
             "min_duration_minutes": round(float(arr.min()), 1),
             "max_duration_minutes": round(float(arr.max()), 1),
@@ -128,6 +130,7 @@ def flag_atypical_stops(
     stops: list[dict[str, Any]],
     location_radius_m: float = _DEFAULT_LOCATION_RADIUS_M,
     duration_z_threshold: float = _DEFAULT_DURATION_Z,
+    robust: bool = False,
 ) -> list[dict[str, Any]]:
     """
     Marca cada parada de `stops` como típica o atípica respecto al `profile` histórico.
@@ -136,7 +139,8 @@ def flag_atypical_stops(
       - ubicacion_no_habitual: no cae dentro del radio de ninguna ubicación frecuente
       - tipo_no_habitual: la categoría final no aparece en el historial del asset
       - duracion_anomala: la duración se aleja > duration_z_threshold desviaciones
-        estándar del promedio histórico para esa categoría
+        estándar del promedio histórico para esa categoría; con robust=True, cae
+        fuera de [p25 - 1.5·IQR, p75 + 1.5·IQR] de esa categoría (Caso 4)
     """
     freq_locs = profile.get("frequent_locations", [])
     known_cats = {c["category"]: c for c in profile.get("categories", [])}
@@ -158,7 +162,18 @@ def flag_atypical_stops(
         if known_cats and cat not in known_cats:
             reasons.append("tipo_no_habitual")
 
-        if cat in known_cats:
+        if cat in known_cats and robust:
+            stat = known_cats[cat]
+            dur = s.get("duration_minutes", 0.0)
+            q1, q3 = stat["p25_duration_minutes"], stat["p75_duration_minutes"]
+            iqr = q3 - q1
+            if iqr > 0:
+                low, high = q1 - 1.5 * iqr, q3 + 1.5 * iqr
+            else:
+                low, high = stat["min_duration_minutes"], stat["max_duration_minutes"]
+            if stat["count"] >= 3 and not (low <= dur <= high):
+                reasons.append("duracion_anomala")
+        elif cat in known_cats:
             stat = known_cats[cat]
             mean = stat["avg_duration_minutes"]
             std = stat["std_duration_minutes"]

@@ -35,7 +35,7 @@ from app.eventtype_joiner import load_and_merge_pos_eventtype
 from app.eventtype_reader import get_eventtype_csv_path
 from app.ml.model import RouteMLService
 from app.route_learning import build_route_learning_model, predict_destination
-from app.route_stop_patterns import build_route_stop_patterns, flag_atypical_trip, assign_stops_to_routes
+from app.route_stop_patterns import build_route_stop_patterns, evaluate_route_trips, assign_stops_to_routes
 from app.route_duration_patterns import build_route_duration_patterns, flag_atypical_duration
 from app.pos_reader import get_pos_directory, list_pos_csv_files
 from app.route_detection import detect_routes_by_asset_client
@@ -1060,11 +1060,14 @@ async def stops_route_anomalies(
     origin_radius_km: float = 8.0,
     dest_radius_km: float = 8.0,
     min_trips_for_pattern: int = 3,
+    min_reference_trips: int = 4,
 ) -> dict:
     """
     Caso 4: evalúa cada viaje histórico de cada ruta habitual contra el patrón normal
-    de esa ruta y devuelve los viajes atípicos (cantidad, ubicación, tipo, duración o
-    secuencia de paradas fuera de lo común), con severidad. Ver nota de alcance en
+    de esa ruta, construido con los demás viajes (el evaluado se excluye), y devuelve
+    los viajes atípicos (cantidad, ubicación, tipo, duración o secuencia de paradas
+    fuera de lo común), con severidad. Las rutas con menos de min_reference_trips
+    viajes además del evaluado no se evalúan. Ver nota de alcance en
     /routes/stops/route-patterns (sin driverId en el dataset).
     """
     merged_subset = _load_asset_client_subset(asset_id, client_id, date_from, date_to)
@@ -1082,10 +1085,11 @@ async def stops_route_anomalies(
         stop_assignment = assign_stops_to_routes(routes, stops)
 
         alerts: list[dict] = []
+        evaluated = 0
         for pattern in model["route_patterns"]:
-            for route_idx in pattern["route_indices"]:
-                trip_stops = stop_assignment.get(route_idx, [])
-                trip = flag_atypical_trip(pattern, trip_stops)
+            results = evaluate_route_trips(pattern, stop_assignment, min_reference_trips=min_reference_trips)
+            evaluated += len(results)
+            for route_idx, trip in results:
                 if not trip["is_atypical"]:
                     continue
                 route = routes[route_idx]
@@ -1108,7 +1112,9 @@ async def stops_route_anomalies(
         alerts.sort(key=lambda a: (-{"alta": 2, "media": 1, "baja": 0}[a["severity"]], a["start_timestamp"] or ""))
         return {
             "total_route_groups": model["total_route_groups"],
-            "total_trips_evaluated": sum(p["total_trips"] for p in model["route_patterns"]),
+            "total_trips_evaluated": evaluated,
+            "trips_without_reference": sum(p["total_trips"] for p in model["route_patterns"]) - evaluated,
+            "min_reference_trips": min_reference_trips,
             "atypical_trip_count": len(alerts),
             "route_patterns": model["route_patterns"],
             "alerts": alerts,

@@ -17,8 +17,11 @@ Fases:
   3. Para cada ruta habitual con suficientes viajes, aprende: número típico de
      paradas, perfil de ubicaciones/categorías/duraciones (reutiliza
      asset_stop_profile.py) y secuencia típica de categorías.
-  4. Evalúa cada viaje histórico de esa ruta contra el patrón aprendido y genera
-     una alerta cuando se aparta (mismo criterio de severidad simple).
+  4. Evalúa cada viaje histórico de esa ruta contra una referencia construida con
+     los DEMÁS viajes de la ruta (el viaje evaluado se excluye de su propia
+     referencia) y genera una alerta cuando se aparta (mismo criterio de severidad
+     simple). Cantidades y duraciones se comparan con mediana y rango intercuartil
+     (resistentes a valores extremos), no con promedio ± desviación estándar.
 """
 from __future__ import annotations
 
@@ -28,12 +31,15 @@ from typing import Any
 import pandas as pd
 
 from app.asset_stop_profile import build_profile_from_stops, flag_atypical_stops
+from app.route_duration_patterns import _iqr_bounds
 from app.route_learning import cluster_points, extract_route_endpoints, is_meaningful_trip, label_route_patterns
 
 _DEFAULT_ORIGIN_RADIUS_KM = 8.0
 _DEFAULT_DEST_RADIUS_KM = 8.0
 _MIN_TRIPS_FOR_PATTERN = 3
-_STOP_COUNT_Z = 2.0
+# Viajes de la misma ruta (sin contar el evaluado) necesarios para evaluar un viaje.
+# Con 2 la banda IQR y la secuencia típica salen de casi nada y todo parece atípico.
+_MIN_REFERENCE_TRIPS = 4
 
 
 def _haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
@@ -94,6 +100,25 @@ def _typical_sequence(trip_stop_lists: list[list[dict[str, Any]]]) -> tuple[list
     return list(best_seq), round(counts[best_seq] / len(sequences) * 100, 1)
 
 
+def _stop_pattern_stats(trip_stop_lists: list[list[dict[str, Any]]]) -> dict[str, Any]:
+    """Estadísticas de paradas de un conjunto de viajes: cantidad (mediana, cuartiles y
+    banda IQR), secuencia típica y perfil de ubicaciones/categorías/duraciones."""
+    counts = pd.Series([len(lst) for lst in trip_stop_lists], dtype="float64")
+    low, high = _iqr_bounds(counts)
+    typical_seq, typical_seq_pct = _typical_sequence(trip_stop_lists)
+    return {
+        "median_stop_count": round(float(counts.median()), 1),
+        "p25_stop_count": round(float(counts.quantile(0.25)), 1),
+        "p75_stop_count": round(float(counts.quantile(0.75)), 1),
+        "min_stop_count": int(counts.min()),
+        "max_stop_count": int(counts.max()),
+        "stop_count_band": [max(0.0, round(low, 1)), round(high, 1)],
+        "typical_sequence": typical_seq,
+        "typical_sequence_pct": typical_seq_pct,
+        "stop_profile": build_profile_from_stops([s for lst in trip_stop_lists for s in lst]),
+    }
+
+
 def build_route_stop_patterns(
     routes: list[dict[str, Any]],
     stops: list[dict[str, Any]],
@@ -137,11 +162,6 @@ def build_route_stop_patterns(
             continue
 
         trip_stop_lists = [stop_assignment.get(i, []) for i in route_indices]
-        stop_counts = [len(lst) for lst in trip_stop_lists]
-        counts_series = pd.Series(stop_counts, dtype="float64")
-        all_stops_flat = [s for lst in trip_stop_lists for s in lst]
-
-        typical_seq, typical_seq_pct = _typical_sequence(trip_stop_lists)
 
         patterns.append({
             "origin_cluster_id": oid,
@@ -152,13 +172,7 @@ def build_route_stop_patterns(
                for j, k in enumerate(("origin_lat", "origin_lon", "destination_lat", "destination_lon"))},
             "total_trips": len(route_indices),
             "route_indices": route_indices,
-            "avg_stop_count": round(float(counts_series.mean()), 2),
-            "std_stop_count": round(float(counts_series.std()) if len(counts_series) > 1 else 0.0, 2),
-            "min_stop_count": int(counts_series.min()),
-            "max_stop_count": int(counts_series.max()),
-            "typical_sequence": typical_seq,
-            "typical_sequence_pct": typical_seq_pct,
-            "stop_profile": build_profile_from_stops(all_stops_flat),
+            **_stop_pattern_stats(trip_stop_lists),
         })
 
     patterns.sort(key=lambda p: -p["total_trips"])
@@ -183,21 +197,22 @@ def _severity(reason_count: int) -> str:
 def flag_atypical_trip(
     route_pattern: dict[str, Any],
     trip_stops: list[dict[str, Any]],
-    stop_count_z: float = _STOP_COUNT_Z,
 ) -> dict[str, Any]:
     """Compara un viaje (paradas ya clasificadas) contra el patrón normal de su ruta
     habitual y devuelve las anomalías detectadas — ubicación, tipo, cantidad, duración
-    y secuencia, tal como describe el caso de estudio de paradas atípicas."""
+    y secuencia, tal como describe el caso de estudio de paradas atípicas.
+
+    `route_pattern` debe excluir al viaje evaluado (ver evaluate_route_trips)."""
     reasons: list[str] = []
 
     n = len(trip_stops)
-    mean_c, std_c = route_pattern["avg_stop_count"], route_pattern["std_stop_count"]
-    if std_c > 0 and abs(n - mean_c) > stop_count_z * std_c:
-        reasons.append("exceso_de_paradas" if n > mean_c else "muy_pocas_paradas")
-    elif std_c == 0 and route_pattern["total_trips"] >= 3 and n != mean_c:
-        reasons.append("exceso_de_paradas" if n > mean_c else "muy_pocas_paradas")
+    low, high = route_pattern["stop_count_band"]
+    if n > high:
+        reasons.append("exceso_de_paradas")
+    elif n < low:
+        reasons.append("muy_pocas_paradas")
 
-    flagged_stops = flag_atypical_stops(route_pattern["stop_profile"], trip_stops)
+    flagged_stops = flag_atypical_stops(route_pattern["stop_profile"], trip_stops, robust=True)
     any_atypical_stop = any(s["is_atypical"] for s in flagged_stops)
 
     ordered = sorted(trip_stops, key=lambda s: s.get("start_timestamp") or "")
@@ -216,10 +231,7 @@ def flag_atypical_trip(
 
     return {
         "trip_stop_count": n,
-        "expected_stop_count_range": [
-            max(0, round(mean_c - stop_count_z * std_c, 1)),
-            round(mean_c + stop_count_z * std_c, 1),
-        ],
+        "expected_stop_count_range": [low, high],
         "sequence_actual": actual_seq,
         "sequence_typical": typical_seq,
         "sequence_matches": sequence_matches,
@@ -228,3 +240,25 @@ def flag_atypical_trip(
         "reasons": reasons,
         "severity": _severity(len(reasons)),
     }
+
+
+def evaluate_route_trips(
+    route_pattern: dict[str, Any],
+    stop_assignment: dict[int, list[dict[str, Any]]],
+    min_reference_trips: int = _MIN_REFERENCE_TRIPS,
+) -> list[tuple[int, dict[str, Any]]]:
+    """Evalúa cada viaje de la ruta habitual contra una referencia construida con los
+    demás viajes de la misma ruta (leave-one-out), para que un viaje no suavice su
+    propio patrón: con él incluido, por ejemplo, su categoría nunca sería "no habitual".
+
+    Si la ruta no tiene al menos `min_reference_trips` viajes además del evaluado,
+    devuelve una lista vacía (historial insuficiente para comparar)."""
+    route_indices = route_pattern["route_indices"]
+    if len(route_indices) - 1 < min_reference_trips:
+        return []
+    results: list[tuple[int, dict[str, Any]]] = []
+    for route_idx in route_indices:
+        others = [stop_assignment.get(i, []) for i in route_indices if i != route_idx]
+        reference = _stop_pattern_stats(others)
+        results.append((route_idx, flag_atypical_trip(reference, stop_assignment.get(route_idx, []))))
+    return results
