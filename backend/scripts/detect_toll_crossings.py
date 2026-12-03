@@ -31,6 +31,9 @@ Modos:
   --client-id C --asset-id A   todas las casetas por las que pasó una pareja
   --plaza-id P [--max-assets N] todos los vehículos que pasaron por una plaza
 
+Con --viajes (viajes.csv de detect_route_turnarounds.py) cada cruce se liga a su
+viaje base→base y se escribe viajes_casetas.csv (casetas cruzadas por viaje).
+
 Salida (data/casetas/<etiqueta>/): cruces.csv (uno por evento),
 resumen_plaza_sentido.csv (mediana y rango intercuartil por plaza y sentido) y
 mapa_cruces.html (trayectoria, geocerca, entrada/cruce/salida de cada evento).
@@ -425,15 +428,54 @@ def write_map(ev: pd.DataFrame, plazas: pd.DataFrame, elements: pd.DataFrame, pa
     cols = ["plaza_id", "name", "road_name", "assetId", "clientId", "t_entry", "t_cross", "t_exit", "entorno_s",
             "aproximacion_espera_s", "salida_s", "detencion_s", "cross_dist_m", "bearing", "rumbo", "sentido",
             "n_points_inside", "max_segment_s", "entry_censored", "exit_censored", "estancia_larga",
-            "max_server_delay_s", "exit_road", "destinos_posibles", "destino_metodo", "plazas_alternas",
+            "max_server_delay_s", "exit_road", "destinos_posibles", "destino_metodo", "plazas_alternas", "viaje_n",
             "_entry_pt", "_cross_pt", "_exit_pt", "_track"]
-    records = json.loads(shown[cols].to_json(orient="records"))
+    records = json.loads(shown.reindex(columns=cols).to_json(orient="records"))
     data = {"title": f"Cruces por casetas · {label.replace('_', ' ')}", "geofence_m": GEOFENCE_M,
             "gap_flag_s": GAP_FLAG_S, "plazas": plaza_info, "events": records,
             "truncated": total if total > MAP_MAX_EVENTS else None}
     template = Path(__file__).with_name("mapa_casetas_template.html").read_text(encoding="utf-8")
     path.write_text(template.replace("__DATA__", json.dumps(data, ensure_ascii=False, separators=(",", ":"))),
                     encoding="utf-8")
+
+
+def attach_trips(ev: pd.DataFrame, trips: pd.DataFrame) -> pd.DataFrame:
+    """Asigna a cada cruce el viaje base→base (detect_route_turnarounds.py) que lo contiene."""
+    ev = ev.copy()
+    ev["viaje_n"] = pd.array([pd.NA] * len(ev), dtype="Int64")
+    t_cross = pd.to_datetime(ev["t_cross"])
+    for trip in trips.itertuples():
+        # inicio/fin vienen redondeados al minuto
+        start = pd.to_datetime(trip.inicio)
+        end = pd.to_datetime(trip.fin) + pd.Timedelta(seconds=59)
+        sel = (ev["assetId"] == trip.assetId) & (ev["clientId"] == trip.clientId) & t_cross.between(start, end)
+        ev.loc[sel, "viaje_n"] = trip.viaje_n
+    return ev
+
+
+def trip_summary(ev: pd.DataFrame, trips: pd.DataFrame) -> pd.DataFrame:
+    """Una fila por viaje: casetas cruzadas en orden, tiempo en sus entornos y detenciones."""
+    rows = []
+    for trip in trips.itertuples():
+        g = ev[(ev["viaje_n"] == trip.viaje_n) & (ev["assetId"] == trip.assetId)
+               & (ev["clientId"] == trip.clientId)].sort_values("t_cross")
+        normal = g[~g["estancia_larga"]]
+        rows.append({
+            "viaje_n": trip.viaje_n, "assetId": trip.assetId, "clientId": trip.clientId,
+            "inicio": trip.inicio, "fin": trip.fin,
+            "origen": f"{trip.sitio_origen} ({trip.rol_origen})", "destino": trip.sitio_destino,
+            "km": trip.km, "horas_total": trip.horas_total,
+            "n_cruces": len(g),
+            "casetas": " → ".join(
+                f"{n if isinstance(n, str) else f'Plaza {pid} s/n' + (f' ({r})' if isinstance(r, str) else '')} [{sen}]"
+                for n, pid, r, sen in zip(g["name"], g["plaza_id"], g["road_name"], g["sentido"])),
+            "min_en_entornos": round(normal["entorno_s"].sum() / 60, 1),
+            "min_detenido_en_casetas": round(normal["detencion_s"].sum() / 60, 1),
+            "cruces_con_detencion": int((normal["detencion_s"] > 0).sum()),
+            "estancias_largas": int(g["estancia_larga"].sum()),
+            "destinos_tras_ultima_caseta": g["destinos_posibles"].iloc[-1] if len(g) else None,
+        })
+    return pd.DataFrame(rows)
 
 
 def load_positions(con, where: str, params: list) -> pd.DataFrame:
@@ -451,7 +493,13 @@ def main() -> None:
     parser.add_argument("--plaza-id", type=int)
     parser.add_argument("--max-assets", type=int, default=None,
                         help="modo --plaza-id: limitar a los N assets con más posiciones")
+    parser.add_argument("--viajes", type=Path, default=None,
+                        help="viajes.csv de detect_route_turnarounds.py (por omisión, en modo asset: "
+                             "docs/rutas_<cliente>_<asset>/viajes.csv si existe)")
     args = parser.parse_args()
+    if args.viajes is None and args.client_id is not None and args.asset_id is not None:
+        default = ROOT / "docs" / f"rutas_{args.client_id}_{args.asset_id}" / "viajes.csv"
+        args.viajes = default if default.exists() else None
 
     plazas, elements = load_catalog()
     con = duckdb.connect(str(get_default_duckdb_path()), read_only=True)
@@ -509,6 +557,13 @@ def main() -> None:
 
     out = OUT_DIR / label
     out.mkdir(parents=True, exist_ok=True)
+    if args.viajes is not None:
+        trips = pd.read_csv(args.viajes)
+        ev = attach_trips(ev, trips)
+        trips = trips[trips.set_index(["assetId", "clientId"]).index.isin(
+            ev.set_index(["assetId", "clientId"]).index.unique())]
+        trip_summary(ev, trips).to_csv(out / "viajes_casetas.csv", index=False)
+        print(f"  viajes: {args.viajes} ({ev['viaje_n'].notna().sum()} de {len(ev)} cruces dentro de un viaje)")
     write_map(ev, plazas, elements, out / "mapa_cruces.html", label)
     ev.drop(columns=[c for c in ev.columns if c.startswith("_")]).to_csv(
         out / "cruces.csv", index=False)

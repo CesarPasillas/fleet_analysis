@@ -146,7 +146,7 @@ function show(i) {
   if (e.entry_censored || e.exit_censored) flags.push('la trayectoria empieza o termina dentro de la geocerca');
   if (e.max_segment_s > DATA.gap_flag_s) flags.push(`hueco de ${Math.round(e.max_segment_s / 60)} min entre posiciones`);
   $('detail').innerHTML = `<h2>${e.name || 'Plaza ' + e.plaza_id} · ${e.sentido}</h2><dl>
-    <dt>Asset / cliente</dt><dd>${e.assetId} / ${e.clientId}</dd>
+    <dt>Asset / cliente</dt><dd>${e.assetId} / ${e.clientId}${e.viaje_n != null ? ' · viaje ' + e.viaje_n : ''}</dd>
     <dt>Carretera de la caseta</dt><dd>${e.road_name || '–'}</dd>
     <dt>Entrada · cruce · salida</dt><dd>${e.t_entry.slice(11)} · ${e.t_cross.slice(11)} · ${e.t_exit.slice(11)} (${e.t_cross.slice(0, 10)})</dd>
     <dt>Tiempo en el entorno</dt><dd>${fmtMin(e.entorno_s)}</dd>
