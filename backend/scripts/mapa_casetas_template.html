@@ -158,6 +158,7 @@ function show(i) {
     <dt>Aproximación y espera</dt><dd>${fmtMin(e.aproximacion_espera_s)}</dd>
     <dt>Salida</dt><dd>${fmtMin(e.salida_s)}</dd>
     <dt>Detención observada</dt><dd>${e.detencion_s ? fmtMin(e.detencion_s) : 'ninguna'}</dd>
+    <dt>Reparto del tiempo</dt><dd>detenido ${fmtMin(e.t_detenido_s)} · lento ${fmtMin(e.t_lento_s)} · circulación ${fmtMin(e.t_circulacion_s)} · no clasificable ${fmtMin(e.t_no_clasificable_s)}</dd>
     <dt>Rumbo en el cruce</dt><dd>${e.bearing}° (${e.rumbo})</dd>
     <dt>Carretera de salida</dt><dd>${e.exit_road || 'sin coincidencia en carreteras_raw'} <span class="flag">(certeza ${e.certeza_salida}, ${e.km_observados_salida} km observados)</span></dd>
     ${e.secuencia_salida && e.secuencia_salida.includes('→') ? `<dt>Secuencia de carreteras</dt><dd>${e.secuencia_salida}</dd>` : ''}

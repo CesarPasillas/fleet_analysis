@@ -26,6 +26,10 @@ segmentos entre posiciones consecutivas, interpolando en el tiempo:
    STOP_TOL_M de la primera, a menos de STOP_SPEED_KMH, durante al menos
    MIN_STOP_S; va del primer registro detenido al primero en movimiento y se
    recorta a la ventana de la visita.
+   Descomposición del caso 3 (suma el tiempo en el entorno): detenido; no
+   clasificable (segmento de más de GAP_FLAG_S); lento (por debajo de SLOW_KMH);
+   circulación (el resto). Las visitas que tocan la geocerca sin pasar por la
+   plaza se escriben en visitas_sin_cruce.csv.
 5. Sentido: rumbo de la trayectoria en el cruce; por plaza, los rumbos se separan
    en dos sentidos opuestos según el eje principal de la plaza.
 6. Carretera de salida: se sigue la trayectoria después de la geocerca hasta
@@ -96,6 +100,8 @@ CROSS_MAX_M = 250.0          # distancia máxima trayectoria-caseta para confirm
 STOP_SPEED_KMH = 5.0         # caso 1: velocidad igual o cercana a cero
 STOP_TOL_M = 100.0           # caso 1: tolerancia de posición por variación del GPS
 MIN_STOP_S = 3 * 60          # caso 1: persistencia mínima (3-5 min)
+SLOW_KMH = 20.0              # caso 3: circulación lenta = movimiento por debajo de esto (promedio del segmento;
+                             # con una posición cada 1-2 min, un paso normal por la plaza promedia 30-60 km/h)
 EXIT_MAX_M = 30000.0         # seguimiento máximo después de la geocerca para identificar el ramal
 EXIT_HIGH_M = 20000.0        # recorrido observado para certeza alta de la carretera de salida
 EXIT_MID_M = 8000.0          # ... y para certeza media
@@ -180,9 +186,10 @@ def _closest_on_segments(a: np.ndarray, b: np.ndarray, p: np.ndarray) -> tuple[n
 
 
 def detect_crossings(track: pd.DataFrame, plazas: pd.DataFrame, elements: pd.DataFrame,
-                     road_tree, plaza_ids=None) -> list[dict]:
+                     road_tree, plaza_ids=None) -> tuple[list[dict], list[dict]]:
+    """Cruces confirmados y visitas a la geocerca sin cruce confirmado."""
     if len(track) < 2:
-        return []
+        return [], []
     lat0 = float(track["latitude"].median())
     xy = _xy(track["latitude"], track["longitude"], lat0)
     t = track["gpsTimestamp"].to_numpy() / 1000.0
@@ -209,7 +216,7 @@ def detect_crossings(track: pd.DataFrame, plazas: pd.DataFrame, elements: pd.Dat
                 touches.setdefault(j, []).append(s)
 
     cum_m = np.concatenate([[0.0], np.cumsum(np.where(seg_ok, seg_len, 0.0))])
-    events = []
+    events, visits = [], []
     for j, segs in touches.items():
         # visitas = corridas de segmentos consecutivos
         runs, cur = [], [segs[0]]
@@ -232,6 +239,10 @@ def detect_crossings(track: pd.DataFrame, plazas: pd.DataFrame, elements: pd.Dat
                 if dist[k] < best[0]:
                     best = (float(dist[k]), k, float(u[k]))
             if best[0] > CROSS_MAX_M:
+                # vía cercana, retorno antes de la plaza o instalación ajena
+                visits.append({"assetId": int(track["assetId"].iloc[0]), "clientId": int(track["clientId"].iloc[0]),
+                               "plaza_id": int(pids[j]), "t_entry": t[run[0]], "t_exit": t[run[-1] + 1],
+                               "dist_min_caseta_m": round(best[0]), "n_segmentos": len(run)})
                 continue
             _, k, u = best
             s_cross = run[k]
@@ -245,7 +256,14 @@ def detect_crossings(track: pd.DataFrame, plazas: pd.DataFrame, elements: pd.Dat
             t_in = t[s_in] + u_in * seg_dt[s_in]
             t_out = t[s_out] + u_out * seg_dt[s_out]
 
-            stop_s = _observed_stops(xy, t, s_in, s_out + 1, t_in, t_out)
+            stop_segs = _observed_stops(xy, t, s_in, s_out + 1)
+            breakdown = _time_breakdown(xy, t, run, stop_segs, t_in, t_out)
+            stop_s = breakdown["t_detenido_s"]
+            # dónde ocurrió la detención: distancia de las posiciones detenidas a la caseta más cercana
+            # (junto a la plaza = fila o cobro; lejos = parador, gasolinera u otra instalación)
+            stop_pts = [i for i in stop_segs if s_in <= i <= s_out + 1]
+            stop_dist = (float(np.median([np.min(np.hypot(*(booths - xy[i]).T)) for i in stop_pts]))
+                         if stop_pts else None)
 
             entry_state = ("indeterminada" if inside_first
                            else "estimada" if seg_dt[s_in] > GAP_FLAG_S else "observada")
@@ -284,6 +302,8 @@ def detect_crossings(track: pd.DataFrame, plazas: pd.DataFrame, elements: pd.Dat
                 "aproximacion_espera_s": round(t_cross - t_entry) if t_entry else None,
                 "salida_s": round(t_exit - t_cross) if t_exit else None,
                 "detencion_s": round(stop_s),
+                **breakdown,
+                "dist_detencion_caseta_m": round(stop_dist) if stop_dist is not None else None,
                 "estado_registro": record_state,
                 "estado_entrada": entry_state,
                 "estado_cruce": cross_state,
@@ -311,26 +331,48 @@ def detect_crossings(track: pd.DataFrame, plazas: pd.DataFrame, elements: pd.Dat
                 "_track": [[round(float(lat_arr[i]), 6), round(float(lon_arr[i]), 6), int(t[i])]
                            for i in range(lo, min(hi, len(track) - 1) + 1)],
             })
-    return events
+    return events, visits
 
 
-def _observed_stops(xy, t, i0: int, i1: int, t_in: float, t_out: float) -> float:
-    """Segundos detenido (criterios del caso 1) dentro de la ventana [t_in, t_out]."""
-    total, i, n = 0.0, i0, len(t)
+def _observed_stops(xy, t, i0: int, i1: int) -> set[int]:
+    """Segmentos (índice del punto inicial) que forman paradas con los criterios del caso 1."""
+    stop_segs, i, n = set(), i0, len(t)
     while i <= i1:
         j = i + 1
         while (j < n and t[j] - t[j - 1] <= MAX_SEGMENT_S
                and np.hypot(*(xy[j] - xy[i])) <= STOP_TOL_M
                and np.hypot(*(xy[j] - xy[j - 1])) / max(t[j] - t[j - 1], 1) * 3.6 < STOP_SPEED_KMH):
             j += 1
-        # parada: del primer registro detenido (i) al primero en movimiento (j)
-        end = t[j] if j < n and t[j] - t[j - 1] <= MAX_SEGMENT_S else t[j - 1]
-        if j - 1 > i and end - t[i] >= MIN_STOP_S:
-            total += max(0.0, min(end, t_out) - max(t[i], t_in))
+        # parada: del primer registro detenido (i) al primero en movimiento (j); si después
+        # viene un hueco o termina la trayectoria, hasta el último registro detenido (j - 1)
+        last = j if j < n and t[j] - t[j - 1] <= MAX_SEGMENT_S else j - 1
+        if j - 1 > i and t[last] - t[i] >= MIN_STOP_S:
+            stop_segs.update(range(i, last))
             i = j
         else:
             i += 1
-    return total
+    return stop_segs
+
+
+def _time_breakdown(xy, t, run: list[int], stop_segs: set[int], t_in: float, t_out: float) -> dict:
+    """Caso 3: reparte [t_in, t_out] en detenido, lento, circulación y no clasificable
+    (categorías excluyentes que suman el tiempo total)."""
+    out = {"t_detenido_s": 0.0, "t_lento_s": 0.0, "t_circulacion_s": 0.0, "t_no_clasificable_s": 0.0}
+    for s in run:
+        overlap = max(0.0, min(t[s + 1], t_out) - max(t[s], t_in))
+        if overlap == 0:
+            continue
+        dt = t[s + 1] - t[s]
+        if s in stop_segs:
+            key = "t_detenido_s"
+        elif dt > GAP_FLAG_S:
+            key = "t_no_clasificable_s"
+        elif np.hypot(*(xy[s + 1] - xy[s])) / max(dt, 1) * 3.6 < SLOW_KMH:
+            key = "t_lento_s"
+        else:
+            key = "t_circulacion_s"
+        out[key] += overlap
+    return {k: round(v) for k, v in out.items()}
 
 
 def _exit_road(track, xy, t, cum_m, start_idx, road_tree) -> dict:
@@ -570,7 +612,8 @@ def write_map(ev: pd.DataFrame, plazas: pd.DataFrame, elements: pd.DataFrame, pa
         plaza_info[int(row.plaza_id)] = {"name": row.name if isinstance(row.name, str) else None,
                                          "lat": row.lat, "lon": row.lon, "booths": pts}
     cols = ["plaza_id", "name", "road_name", "assetId", "clientId", "t_entry", "t_cross", "t_exit", "entorno_s",
-            "aproximacion_espera_s", "salida_s", "detencion_s", "cross_dist_m", "bearing", "rumbo", "sentido",
+            "aproximacion_espera_s", "salida_s", "detencion_s", "t_detenido_s", "t_lento_s", "t_circulacion_s",
+            "t_no_clasificable_s", "dist_detencion_caseta_m", "cross_dist_m", "bearing", "rumbo", "sentido",
             "n_points_inside", "max_segment_s", "estado_registro", "estado_entrada", "estado_cruce",
             "estado_salida", "estancia_larga", "max_server_delay_s", "exit_road", "secuencia_salida",
             "km_observados_salida", "certeza_salida", "destinos_posibles", "destino_metodo", "certeza_destino",
@@ -708,9 +751,11 @@ def main() -> None:
     print(f"  {len(pos):,} posiciones, {pos['assetId'].nunique()} assets")
     groups = pos.groupby(["clientId", "assetId"])
 
-    events = []
+    events, visits = [], []
     for _, g in groups:
-        events.extend(detect_crossings(clean_track(g), plazas, elements, road_tree, plaza_ids))
+        found, near = detect_crossings(clean_track(g), plazas, elements, road_tree, plaza_ids)
+        events.extend(found)
+        visits.extend(near)
     if not events:
         print("Sin cruces detectados.")
         return
@@ -752,6 +797,12 @@ def main() -> None:
         trip_summary(ev, trips).to_csv(out / "viajes_casetas.csv", index=False)
         print(f"  viajes: {args.viajes} ({ev['viaje_n'].notna().sum()} de {len(ev)} cruces dentro de un viaje)")
     write_map(ev, plazas, elements, out / "mapa_cruces.html", label)
+    if visits:
+        vis = pd.DataFrame(visits)
+        for col in ("t_entry", "t_exit"):
+            vis[col] = (pd.to_datetime(vis[col], unit="s", utc=True)
+                        .dt.tz_convert(LOCAL_TZ).dt.strftime("%Y-%m-%d %H:%M:%S"))
+        plazas[["plaza_id", "name"]].merge(vis, on="plaza_id").to_csv(out / "visitas_sin_cruce.csv", index=False)
     ev.drop(columns=[c for c in ev.columns if c.startswith("_")]).to_csv(
         out / "cruces.csv", index=False)
     if ev["assetId"].nunique() > 1:
