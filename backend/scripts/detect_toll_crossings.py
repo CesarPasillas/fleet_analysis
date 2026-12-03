@@ -12,20 +12,38 @@ segmentos entre posiciones consecutivas, interpolando en el tiempo:
 2. Visita: tramo de segmentos consecutivos que tocan la geocerca de 2 km de una
    plaza. La entrada y la salida se interpolan donde el segmento corta el círculo.
 3. Cruce: la trayectoria pasa a menos de CROSS_MAX_M de algún elemento OSM de la
-   plaza (carriles/casetas). Si no, el vehículo solo circuló cerca por otra vía y
-   la visita se descarta. La hora de cruce se interpola en el punto más cercano.
+   plaza (carriles/casetas). Si no, el vehículo solo circuló cerca por otra vía o
+   dio vuelta antes de la plaza, y la visita se descarta. La hora de cruce se
+   interpola en el punto más cercano.
+   Estado de cada marca (entrada, cruce, salida): observada; estimada si el
+   segmento que la contiene dura más de GAP_FLAG_S; indeterminada si la
+   trayectoria empieza o termina dentro de la geocerca (hueco de datos). Una marca
+   indeterminada deja vacíos los tiempos que dependen de ella, pero el cruce se
+   conserva (estado_registro = incompleto).
 4. Tiempos (definiciones del documento): entorno = salida - entrada;
-   aproximación y espera = cruce - entrada; salida = salida geocerca - cruce;
-   detención observada = suma de segmentos dentro de la visita con velocidad
-   menor a STOP_SPEED_KMH.
+   aproximación y espera = cruce - entrada; salida = salida geocerca - cruce.
+   Detención observada con los criterios del caso 1: posiciones dentro de
+   STOP_TOL_M de la primera, a menos de STOP_SPEED_KMH, durante al menos
+   MIN_STOP_S; va del primer registro detenido al primero en movimiento y se
+   recorta a la ventana de la visita.
 5. Sentido: rumbo de la trayectoria en el cruce; por plaza, los rumbos se separan
    en dos sentidos opuestos según el eje principal de la plaza.
-6. Carretera de salida: carretera de carreteras_raw más frecuente en los
-   EXIT_LOOKAHEAD_M posteriores a la salida de la geocerca.
+6. Carretera de salida: se sigue la trayectoria después de la geocerca hasta
+   EXIT_MAX_M (o hasta un hueco de datos o una parada), porque la bifurcación que
+   distingue el ramal puede quedar fuera de los 2 km. La carretera de salida es la
+   última en la que el vehículo se mantiene EXIT_SETTLE_POINTS posiciones
+   seguidas; certeza alta con >= EXIT_HIGH_M observados, media con >= EXIT_MID_M.
 7. Destinos posibles: localidades OSM nombradas en la carretera de salida que
    quedan en la dirección del tramo de salida; si no hay, las ciudades más
    pobladas dentro de un cono alrededor de ese rumbo (solo alternativas).
-   Cada sentido de la plaza se nombra con su destino más frecuente.
+   Certeza: la de la salida si el destino sale de la carretera, baja si sale
+   solo del rumbo. Cada sentido de la plaza se nombra con su destino más frecuente.
+8. Costo: tarifa del tramo que cobra la plaza (casetas_plaza_tarifa.csv,
+   relación revisada a mano con tarifas de CAPUFE y de la SCT) para la categoría
+   VEHICLE_CLASS. Sin relación, el importe queda indeterminado. Si la tarifa
+   disponible entró en vigor después del cruce, el importe se marca así porque
+   el documento pide la tarifa vigente en la fecha del cruce. No hay
+   transacciones de peaje, así que el importe confirmado queda vacío.
 
 Modos:
   --client-id C --asset-id A   todas las casetas por las que pasó una pareja
@@ -67,16 +85,24 @@ MAX_SPEED_KMH = 180.0        # saltos más rápidos que esto se descartan como r
 MAX_SEGMENT_S = 20 * 60      # segmentos más largos son huecos de datos y no se usan
 GAP_FLAG_S = 5 * 60          # visita con un segmento más largo que esto = tiempos poco precisos
 CROSS_MAX_M = 250.0          # distancia máxima trayectoria-caseta para confirmar el cruce
-STOP_SPEED_KMH = 5.0         # segmento más lento que esto cuenta como detención
-EXIT_LOOKAHEAD_M = 8000.0    # tramo posterior a la salida para identificar la carretera
+STOP_SPEED_KMH = 5.0         # caso 1: velocidad igual o cercana a cero
+STOP_TOL_M = 100.0           # caso 1: tolerancia de posición por variación del GPS
+MIN_STOP_S = 3 * 60          # caso 1: persistencia mínima (3-5 min)
+EXIT_MAX_M = 30000.0         # seguimiento máximo después de la geocerca para identificar el ramal
+EXIT_HIGH_M = 20000.0        # recorrido observado para certeza alta de la carretera de salida
+EXIT_MID_M = 8000.0          # ... y para certeza media
+EXIT_SETTLE_POINTS = 3       # posiciones seguidas en la misma carretera para darla por tomada
 ROAD_MATCH_M = 300.0
 LONG_STAY_S = 60 * 60        # detención mayor dentro de la geocerca = estancia, no tiempo de cruce
-PLAZA_BBOX_DEG = 0.1         # modo --plaza-id: posiciones cargadas alrededor de la plaza (~11 km)
+PLAZA_BBOX_DEG = 0.02        # modo --plaza-id: caja para elegir los assets que pasan por la plaza (~2 km)
+TRACK_BBOX_DEG = 0.3         # ... y caja de las posiciones que se cargan de esos assets (~33 km, cubre EXIT_MAX_M)
 DEST_MAX_ANGLE = 60.0        # ciudad de la carretera de salida compatible con el rumbo (grados)
 DEST_MIN_KM = 15.0           # la localidad donde está la caseta no cuenta como destino
 CONE_MAX_ANGLE = 25.0        # sin ciudad en el nombre de la carretera: ciudades dentro de este cono
 CONE_MIN_KM, CONE_MAX_KM = 15.0, 300.0
 MAP_MAX_EVENTS = 3000        # cruces incluidos en el mapa HTML
+VEHICLE_CLASS = "C5"         # supuesto: tractocamión de 5 ejes (no hay categoría por asset en los datos)
+PLAZA_TARIFFS = Path(__file__).with_name("casetas_plaza_tarifa.csv")
 COMPASS = ["N", "NE", "E", "SE", "S", "SO", "O", "NO"]
 # nombres de carreteras que no coinciden con el nombre de la localidad en OSM
 CITY_ALIASES = {"MEXICO": "CIUDAD DE MEXICO", "QUERETARO": "SANTIAGO DE QUERETARO"}
@@ -208,8 +234,18 @@ def detect_crossings(track: pd.DataFrame, plazas: pd.DataFrame, elements: pd.Dat
             t_in = t[s_in] + u_in * seg_dt[s_in]
             t_out = t[s_out] + u_out * seg_dt[s_out]
 
-            speeds = seg_len[run] / np.maximum(seg_dt[run], 1) * 3.6
-            stop_s = float(seg_dt[run][speeds < STOP_SPEED_KMH].sum())
+            stop_s = _observed_stops(xy, t, s_in, s_out + 1, t_in, t_out)
+
+            entry_state = ("indeterminada" if inside_first
+                           else "estimada" if seg_dt[s_in] > GAP_FLAG_S else "observada")
+            exit_state = ("indeterminada" if inside_last
+                          else "estimada" if seg_dt[s_out] > GAP_FLAG_S else "observada")
+            cross_state = "estimada" if seg_dt[s_cross] > GAP_FLAG_S else "observada"
+            states = {entry_state, exit_state, cross_state}
+            record_state = ("incompleto" if "indeterminada" in states
+                            else "estimado" if "estimada" in states else "completo")
+            t_entry = None if entry_state == "indeterminada" else t_in
+            t_exit = None if exit_state == "indeterminada" else t_out
 
             # rumbo en el cruce: de la posición previa a la siguiente alrededor del segmento
             p0, p1 = xy[max(s_cross - 1, s_in)], xy[min(s_cross + 2, s_out + 1)]
@@ -217,7 +253,8 @@ def detect_crossings(track: pd.DataFrame, plazas: pd.DataFrame, elements: pd.Dat
                 p0, p1 = a[s_cross], b[s_cross]
             bearing = float(np.degrees(np.arctan2(p1[0] - p0[0], p1[1] - p0[1])) % 360)
 
-            exit_road, look_end = _exit_road(track, xy, cum_m, s_out + 1, road_tree, lat0)
+            exit_info = _exit_road(track, xy, t, cum_m, s_out + 1, road_tree)
+            look_end = exit_info["end_idx"]
             lat_arr, lon_arr = track["latitude"].to_numpy(), track["longitude"].to_numpy()
 
             def at(seg: int, u_: float) -> list[float]:
@@ -229,27 +266,34 @@ def detect_crossings(track: pd.DataFrame, plazas: pd.DataFrame, elements: pd.Dat
                 "assetId": int(track["assetId"].iloc[0]),
                 "clientId": int(track["clientId"].iloc[0]),
                 "plaza_id": int(pids[j]),
-                "t_entry": t_in,
+                "t_entry": t_entry,
                 "t_cross": t_cross,
-                "t_exit": t_out,
-                "entorno_s": round(t_out - t_in),
-                "aproximacion_espera_s": round(t_cross - t_in),
-                "salida_s": round(t_out - t_cross),
+                "t_exit": t_exit,
+                "entorno_s": round(t_exit - t_entry) if t_entry and t_exit else None,
+                "aproximacion_espera_s": round(t_cross - t_entry) if t_entry else None,
+                "salida_s": round(t_exit - t_cross) if t_exit else None,
                 "detencion_s": round(stop_s),
+                "estado_registro": record_state,
+                "estado_entrada": entry_state,
+                "estado_cruce": cross_state,
+                "estado_salida": exit_state,
                 "cross_dist_m": round(best[0]),
                 "bearing": round(bearing),
                 "rumbo": _compass(bearing),
                 "n_points_inside": int(sum(np.hypot(*(xy[i] - center)) <= GEOFENCE_M
                                            for i in range(s_in, s_out + 2))),
                 "max_segment_s": int(seg_dt[run].max()),
-                "entry_censored": bool(inside_first),
-                "exit_censored": bool(inside_last),
                 "max_server_delay_s": int(np.max(st[s_in:s_out + 2] - t[s_in:s_out + 2])),
-                "exit_road": exit_road,
+                "exit_road": exit_info["road"],
+                "secuencia_salida": exit_info["sequence"],
+                "km_observados_salida": round(exit_info["observed_m"] / 1000, 1),
+                "certeza_salida": exit_info["certainty"],
                 # rumbo del tramo de salida (cruce → fin del tramo revisado): distingue ramales
                 "bearing_salida": round(float(_bearing_dist(*at(s_cross, u),
                                                             lat_arr[min(hi, len(track) - 1)],
                                                             lon_arr[min(hi, len(track) - 1)])[0])),
+                "_t_in": t_in,
+                "_t_out": t_out,
                 "_entry_pt": at(s_in, u_in),
                 "_cross_pt": at(s_cross, u),
                 "_exit_pt": at(s_out, u_out),
@@ -259,19 +303,61 @@ def detect_crossings(track: pd.DataFrame, plazas: pd.DataFrame, elements: pd.Dat
     return events
 
 
-def _exit_road(track, xy, cum_m, start_idx, road_tree, lat0) -> tuple[str | None, int]:
-    """Carretera más frecuente después de la salida e índice final del tramo revisado."""
-    if start_idx >= len(track):
-        return None, start_idx
-    end = int(np.searchsorted(cum_m, cum_m[start_idx] + EXIT_LOOKAHEAD_M, side="right"))
-    idx = np.arange(start_idx, min(end + 1, len(track)))
-    if road_tree is None or len(idx) == 0:
-        return None, start_idx
+def _observed_stops(xy, t, i0: int, i1: int, t_in: float, t_out: float) -> float:
+    """Segundos detenido (criterios del caso 1) dentro de la ventana [t_in, t_out]."""
+    total, i, n = 0.0, i0, len(t)
+    while i <= i1:
+        j = i + 1
+        while (j < n and t[j] - t[j - 1] <= MAX_SEGMENT_S
+               and np.hypot(*(xy[j] - xy[i])) <= STOP_TOL_M
+               and np.hypot(*(xy[j] - xy[j - 1])) / max(t[j] - t[j - 1], 1) * 3.6 < STOP_SPEED_KMH):
+            j += 1
+        # parada: del primer registro detenido (i) al primero en movimiento (j)
+        end = t[j] if j < n and t[j] - t[j - 1] <= MAX_SEGMENT_S else t[j - 1]
+        if j - 1 > i and end - t[i] >= MIN_STOP_S:
+            total += max(0.0, min(end, t_out) - max(t[i], t_in))
+            i = j
+        else:
+            i += 1
+    return total
+
+
+def _exit_road(track, xy, t, cum_m, start_idx, road_tree) -> dict:
+    """Sigue la trayectoria después de la geocerca para identificar la carretera de salida."""
+    info = {"road": None, "sequence": None, "observed_m": 0.0, "certainty": "baja", "end_idx": start_idx}
+    n = len(track)
+    if start_idx >= n:
+        return info
+    end = start_idx
+    while (end + 1 < n and cum_m[end + 1] - cum_m[start_idx] <= EXIT_MAX_M
+           and t[end + 1] - t[end] <= MAX_SEGMENT_S
+           and not (np.hypot(*(xy[end + 1] - xy[end])) < STOP_TOL_M and t[end + 1] - t[end] >= MIN_STOP_S)):
+        end += 1
+    info["end_idx"] = end
+    info["observed_m"] = float(cum_m[end] - cum_m[start_idx])
+    if road_tree is None:
+        return info
     tree, road_labels, tree_lat0 = road_tree
+    idx = np.arange(start_idx, end + 1)
     pts = _xy(track["latitude"].to_numpy()[idx], track["longitude"].to_numpy()[idx], tree_lat0)
     dist, nearest = tree.query(pts)
-    names = [road_labels[n][1] for n, d in zip(nearest, dist) if d <= ROAD_MATCH_M]
-    return (Counter(names).most_common(1)[0][0] if names else None), int(idx[-1])
+    names = [road_labels[k][1] for k, d in zip(nearest, dist) if d <= ROAD_MATCH_M]
+    if not names:
+        return info
+    sequence = [names[0]]
+    for name in names[1:]:
+        if name != sequence[-1]:
+            sequence.append(name)
+    # última carretera en la que se mantiene EXIT_SETTLE_POINTS posiciones seguidas
+    road = names[-1]
+    run = len(names) - next((k + 1 for k in range(len(names) - 1, -1, -1) if names[k] != road), 0)
+    if run < EXIT_SETTLE_POINTS:
+        road = Counter(names).most_common(1)[0][0]
+    info["road"] = road
+    info["sequence"] = " → ".join(sequence)
+    info["certainty"] = ("alta" if info["observed_m"] >= EXIT_HIGH_M and run >= EXIT_SETTLE_POINTS
+                         else "media" if info["observed_m"] >= EXIT_MID_M else "baja")
+    return info
 
 
 def _norm(text: str) -> str:
@@ -349,16 +435,16 @@ def merge_overlapping(events: pd.DataFrame) -> pd.DataFrame:
     (cuerpos A/B, casetas de sentido separado, duplicados de OSM). Las visitas de
     un vehículo que se traslapan en el tiempo se reducen a la de la caseta más
     cercana a la trayectoria; las demás quedan en plazas_alternas."""
-    events = events.sort_values(["clientId", "assetId", "t_entry"]).reset_index(drop=True)
+    events = events.sort_values(["clientId", "assetId", "_t_in"]).reset_index(drop=True)
     group = np.zeros(len(events), dtype=int)
     g, end, key = 0, -np.inf, None
-    for i, row in enumerate(events.itertuples()):
-        k = (row.clientId, row.assetId)
-        if k != key or row.t_entry > end:
+    for i, (cid, aid, t_in, t_out) in enumerate(events[["clientId", "assetId", "_t_in", "_t_out"]].itertuples(index=False)):
+        k = (cid, aid)
+        if k != key or t_in > end:
             g += 1
-            end, key = row.t_exit, k
+            end, key = t_out, k
         else:
-            end = max(end, row.t_exit)
+            end = max(end, t_out)
         group[i] = g
     events["grupo"] = group
     keep = events.loc[events.groupby("grupo")["cross_dist_m"].idxmin()].copy()
@@ -399,8 +485,7 @@ def summarize(events: pd.DataFrame, plazas: pd.DataFrame) -> pd.DataFrame:
 
     rows = []
     for (pid, sentido), g in events.groupby(["plaza_id", "sentido"]):
-        good = g[~g["entry_censored"] & ~g["exit_censored"] & (g["max_segment_s"] <= GAP_FLAG_S)
-                 & ~g["estancia_larga"]]
+        good = g[(g["estado_registro"] == "completo") & ~g["estancia_larga"]]
         row = {"plaza_id": pid, "sentido": sentido, "n_cruces": len(g), "n_cruces_precisos": len(good),
                "n_assets": g["assetId"].nunique()}
         for col in ("entorno_s", "aproximacion_espera_s", "detencion_s"):
@@ -427,8 +512,11 @@ def write_map(ev: pd.DataFrame, plazas: pd.DataFrame, elements: pd.DataFrame, pa
                                          "lat": row.lat, "lon": row.lon, "booths": pts}
     cols = ["plaza_id", "name", "road_name", "assetId", "clientId", "t_entry", "t_cross", "t_exit", "entorno_s",
             "aproximacion_espera_s", "salida_s", "detencion_s", "cross_dist_m", "bearing", "rumbo", "sentido",
-            "n_points_inside", "max_segment_s", "entry_censored", "exit_censored", "estancia_larga",
-            "max_server_delay_s", "exit_road", "destinos_posibles", "destino_metodo", "plazas_alternas", "viaje_n",
+            "n_points_inside", "max_segment_s", "estado_registro", "estado_entrada", "estado_cruce",
+            "estado_salida", "estancia_larga", "max_server_delay_s", "exit_road", "secuencia_salida",
+            "km_observados_salida", "certeza_salida", "destinos_posibles", "destino_metodo", "certeza_destino",
+            "plazas_alternas", "viaje_n", "categoria_vehicular", "tarifa_tramo", "tarifa_fuente",
+            "tarifa_vigente_desde", "tarifa_confianza", "importe_estimado", "estado_importe",
             "_entry_pt", "_cross_pt", "_exit_pt", "_track"]
     records = json.loads(shown.reindex(columns=cols).to_json(orient="records"))
     data = {"title": f"Cruces por casetas · {label.replace('_', ' ')}", "geofence_m": GEOFENCE_M,
@@ -437,6 +525,22 @@ def write_map(ev: pd.DataFrame, plazas: pd.DataFrame, elements: pd.DataFrame, pa
     template = Path(__file__).with_name("mapa_casetas_template.html").read_text(encoding="utf-8")
     path.write_text(template.replace("__DATA__", json.dumps(data, ensure_ascii=False, separators=(",", ":"))),
                     encoding="utf-8")
+
+
+def attach_costs(ev: pd.DataFrame) -> pd.DataFrame:
+    tariffs = pd.read_csv(PLAZA_TARIFFS)
+    tariffs = tariffs.rename(columns={"tramo": "tarifa_tramo", "fuente": "tarifa_fuente",
+                                      "vigente_desde": "tarifa_vigente_desde", "confianza": "tarifa_confianza",
+                                      VEHICLE_CLASS: "importe_estimado"})
+    ev = ev.merge(tariffs[["plaza_id", "tarifa_tramo", "tarifa_fuente", "tarifa_vigente_desde",
+                           "tarifa_confianza", "importe_estimado"]], on="plaza_id", how="left")
+    ev["categoria_vehicular"] = VEHICLE_CLASS
+    later = pd.to_datetime(ev["tarifa_vigente_desde"]) > pd.to_datetime(ev["t_cross"].str[:10])
+    ev["estado_importe"] = np.select(
+        [ev["importe_estimado"].isna(), later],
+        ["indeterminado", "estimado con tarifa posterior al cruce"], "estimado")
+    ev["importe_confirmado"] = np.nan
+    return ev
 
 
 def attach_trips(ev: pd.DataFrame, trips: pd.DataFrame) -> pd.DataFrame:
@@ -473,6 +577,9 @@ def trip_summary(ev: pd.DataFrame, trips: pd.DataFrame) -> pd.DataFrame:
             "min_detenido_en_casetas": round(normal["detencion_s"].sum() / 60, 1),
             "cruces_con_detencion": int((normal["detencion_s"] > 0).sum()),
             "estancias_largas": int(g["estancia_larga"].sum()),
+            "importe_estimado": float(g["importe_estimado"].sum()),
+            "cruces_sin_tarifa": int((g["estado_importe"] == "indeterminado").sum()),
+            "cruces_tarifa_posterior": int((g["estado_importe"] == "estimado con tarifa posterior al cruce").sum()),
             "destinos_tras_ultima_caseta": g["destinos_posibles"].iloc[-1] if len(g) else None,
         })
     return pd.DataFrame(rows)
@@ -492,7 +599,7 @@ def main() -> None:
     parser.add_argument("--asset-id", type=int)
     parser.add_argument("--plaza-id", type=int)
     parser.add_argument("--max-assets", type=int, default=None,
-                        help="modo --plaza-id: limitar a los N assets con más posiciones")
+                        help="modo --plaza-id: limitar a los N assets con más posiciones junto a la plaza")
     parser.add_argument("--viajes", type=Path, default=None,
                         help="viajes.csv de detect_route_turnarounds.py (por omisión, en modo asset: "
                              "docs/rutas_<cliente>_<asset>/viajes.csv si existe)")
@@ -509,10 +616,19 @@ def main() -> None:
         p = plazas.set_index("plaza_id").loc[args.plaza_id]
         label = f"plaza_{args.plaza_id}"
         print(f"Plaza {args.plaza_id}: {p['name']} ({p['road_name']})")
+        # 1) assets con posiciones junto a la plaza; 2) sus posiciones en una caja amplia
+        near = con.execute(
+            f"""SELECT clientId, assetId, count(*) AS n FROM pos_raw
+                WHERE latitude BETWEEN ? AND ? AND longitude BETWEEN ? AND ?
+                GROUP BY ALL ORDER BY n DESC, clientId, assetId {f'LIMIT {int(args.max_assets)}' if args.max_assets else ''}""",
+            [p.lat - PLAZA_BBOX_DEG, p.lat + PLAZA_BBOX_DEG, p.lon - PLAZA_BBOX_DEG, p.lon + PLAZA_BBOX_DEG],
+        ).df()
+        con.register("near_assets", near[["clientId", "assetId"]])
         pos = load_positions(
             con,
-            "latitude BETWEEN ? AND ? AND longitude BETWEEN ? AND ?",
-            [p.lat - PLAZA_BBOX_DEG, p.lat + PLAZA_BBOX_DEG, p.lon - PLAZA_BBOX_DEG, p.lon + PLAZA_BBOX_DEG],
+            """latitude BETWEEN ? AND ? AND longitude BETWEEN ? AND ?
+               AND (clientId, assetId) IN (SELECT (clientId, assetId) FROM near_assets)""",
+            [p.lat - TRACK_BBOX_DEG, p.lat + TRACK_BBOX_DEG, p.lon - TRACK_BBOX_DEG, p.lon + TRACK_BBOX_DEG],
         )
         plaza_ids = [args.plaza_id]
     elif args.client_id is not None and args.asset_id is not None:
@@ -524,9 +640,6 @@ def main() -> None:
 
     print(f"  {len(pos):,} posiciones, {pos['assetId'].nunique()} assets")
     groups = pos.groupby(["clientId", "assetId"])
-    if args.max_assets:
-        top = groups.size().nlargest(args.max_assets).index
-        groups = ((k, g) for k, g in groups if k in set(top))
 
     events = []
     for _, g in groups:
@@ -544,8 +657,13 @@ def main() -> None:
                                     localities) for r in ev.itertuples()]
     ev["destinos_posibles"] = ["; ".join(d) for d, _ in dest]
     ev["destino_metodo"] = [m for _, m in dest]
+    ev["certeza_destino"] = np.where((ev["destino_metodo"] == "carretera") & (ev["destinos_posibles"] != ""),
+                                     ev["certeza_salida"], "baja")
     for col in ("t_entry", "t_cross", "t_exit"):
-        ev[col] = pd.to_datetime(ev[col], unit="s", utc=True).dt.tz_convert(LOCAL_TZ).dt.strftime("%Y-%m-%d %H:%M:%S")
+        ev[col] = (pd.to_datetime(ev[col].astype(float), unit="s", utc=True)
+                   .dt.tz_convert(LOCAL_TZ).dt.strftime("%Y-%m-%d %H:%M:%S"))
+    for col in ("entorno_s", "aproximacion_espera_s", "salida_s"):
+        ev[col] = ev[col].astype("Int64")
     ev = plazas[["plaza_id", "name", "road_name"]].merge(ev, on="plaza_id").sort_values(["assetId", "t_cross"])
     # si la caseta más cercana no tiene nombre en OSM, se usa el de una plaza alterna del mismo paso
     names = plazas.set_index("plaza_id")["name"]
@@ -555,6 +673,7 @@ def main() -> None:
         if alt:
             ev.at[i, "name"] = alt[0]
 
+    ev = attach_costs(ev)
     out = OUT_DIR / label
     out.mkdir(parents=True, exist_ok=True)
     if args.viajes is not None:

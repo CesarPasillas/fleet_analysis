@@ -71,7 +71,8 @@ const DATA = __DATA__;
 const $ = id => document.getElementById(id);
 const fmtMin = s => s == null ? '–' : (s / 60).toFixed(1) + ' min';
 const median = a => { if (!a.length) return null; const b = [...a].sort((x, y) => x - y); const m = b.length >> 1; return b.length % 2 ? b[m] : (b[m - 1] + b[m]) / 2; };
-const precise = e => !e.entry_censored && !e.exit_censored && e.max_segment_s <= DATA.gap_flag_s && !e.estancia_larga;
+const precise = e => e.estado_registro === 'completo' && !e.estancia_larga;
+const hhmm = s => s ? s.slice(11) : 'indeterminada';
 
 $('title').textContent = DATA.title;
 const plazaIds = [...new Set(DATA.events.map(e => e.plaza_id))];
@@ -137,25 +138,28 @@ function show(i) {
     const t = new Date(q[2] * 1000).toLocaleTimeString('es-MX', { timeZone: 'America/Mexico_City' });
     L.circleMarker([q[0], q[1]], { radius: 3, color: '#0f172a', weight: 1, fillColor: '#fff', fillOpacity: 1 }).addTo(layer).bindTooltip('GPS ' + t);
   }
-  L.circleMarker(e._entry_pt, { radius: 6, color: '#16a34a', fillOpacity: 1 }).addTo(layer).bindTooltip('entrada ' + e.t_entry.slice(11));
+  L.circleMarker(e._entry_pt, { radius: 6, color: '#16a34a', fillOpacity: 1 }).addTo(layer).bindTooltip('entrada ' + hhmm(e.t_entry));
   L.circleMarker(e._cross_pt, { radius: 7, color: '#0f172a', fillOpacity: 1 }).addTo(layer).bindTooltip('cruce ' + e.t_cross.slice(11));
-  L.circleMarker(e._exit_pt, { radius: 6, color: '#64748b', fillOpacity: 1 }).addTo(layer).bindTooltip('salida ' + e.t_exit.slice(11));
+  L.circleMarker(e._exit_pt, { radius: 6, color: '#64748b', fillOpacity: 1 }).addTo(layer).bindTooltip('salida ' + hhmm(e.t_exit));
   map.fitBounds(L.latLngBounds(pts.concat([[p.lat, p.lon]])).pad(0.15));
   const flags = [];
   if (e.estancia_larga) flags.push('estancia larga (detenido > 1 h): no cuenta en medianas');
-  if (e.entry_censored || e.exit_censored) flags.push('la trayectoria empieza o termina dentro de la geocerca');
+  if (e.estado_registro !== 'completo') flags.push(`registro ${e.estado_registro}: entrada ${e.estado_entrada}, cruce ${e.estado_cruce}, salida ${e.estado_salida}`);
   if (e.max_segment_s > DATA.gap_flag_s) flags.push(`hueco de ${Math.round(e.max_segment_s / 60)} min entre posiciones`);
   $('detail').innerHTML = `<h2>${e.name || 'Plaza ' + e.plaza_id} · ${e.sentido}</h2><dl>
     <dt>Asset / cliente</dt><dd>${e.assetId} / ${e.clientId}${e.viaje_n != null ? ' · viaje ' + e.viaje_n : ''}</dd>
     <dt>Carretera de la caseta</dt><dd>${e.road_name || '–'}</dd>
-    <dt>Entrada · cruce · salida</dt><dd>${e.t_entry.slice(11)} · ${e.t_cross.slice(11)} · ${e.t_exit.slice(11)} (${e.t_cross.slice(0, 10)})</dd>
+    <dt>Entrada · cruce · salida</dt><dd>${hhmm(e.t_entry)} · ${hhmm(e.t_cross)} · ${hhmm(e.t_exit)} (${e.t_cross.slice(0, 10)})</dd>
+    <dt>Estado del registro</dt><dd>${e.estado_registro}</dd>
     <dt>Tiempo en el entorno</dt><dd>${fmtMin(e.entorno_s)}</dd>
     <dt>Aproximación y espera</dt><dd>${fmtMin(e.aproximacion_espera_s)}</dd>
     <dt>Salida</dt><dd>${fmtMin(e.salida_s)}</dd>
     <dt>Detención observada</dt><dd>${e.detencion_s ? fmtMin(e.detencion_s) : 'ninguna'}</dd>
     <dt>Rumbo en el cruce</dt><dd>${e.bearing}° (${e.rumbo})</dd>
-    <dt>Carretera de salida</dt><dd>${e.exit_road || 'sin coincidencia en carreteras_raw'}</dd>
-    <dt>Destinos posibles</dt><dd>${e.destinos_posibles || '–'} <span class="flag">(${e.destino_metodo === 'carretera' ? 'por la carretera de salida' : 'solo por rumbo'})</span></dd>
+    <dt>Carretera de salida</dt><dd>${e.exit_road || 'sin coincidencia en carreteras_raw'} <span class="flag">(certeza ${e.certeza_salida}, ${e.km_observados_salida} km observados)</span></dd>
+    ${e.secuencia_salida && e.secuencia_salida.includes('→') ? `<dt>Secuencia de carreteras</dt><dd>${e.secuencia_salida}</dd>` : ''}
+    <dt>Destinos posibles</dt><dd>${e.destinos_posibles || '–'} <span class="flag">(certeza ${e.certeza_destino}; ${e.destino_metodo === 'carretera' ? 'por la carretera de salida' : 'solo por rumbo'})</span></dd>
+    <dt>Tarifa estimada (${e.categoria_vehicular})</dt><dd>${e.importe_estimado != null ? '$' + e.importe_estimado + ' · ' + e.tarifa_tramo + ' · ' + e.tarifa_fuente + ' desde ' + e.tarifa_vigente_desde : 'indeterminada (plaza sin tramo de cobro asignado)'}${e.estado_importe === 'estimado con tarifa posterior al cruce' ? ' <span class="flag">(tarifa posterior al cruce)</span>' : ''}</dd>
     <dt>Posiciones en la geocerca</dt><dd>${e.n_points_inside} · máx. ${Math.round(e.max_segment_s)} s entre posiciones · distancia a la caseta ${e.cross_dist_m} m</dd>
     <dt>Retraso de servidor máx.</dt><dd>${e.max_server_delay_s} s</dd>
     ${e.plazas_alternas ? `<dt>Otras plazas del paso</dt><dd>${String(e.plazas_alternas).split(';').map(id => DATA.plazas[id]?.name || 'Plaza ' + id).join(', ')}</dd>` : ''}

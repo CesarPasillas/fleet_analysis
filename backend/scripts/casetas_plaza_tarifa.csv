@@ -1,0 +1,14 @@
+plaza_id,plaza,via_id,via,tramo,fuente,vigente_desde,C5,confianza,nota
+17,Palmillas,58,México - Querétaro,Tepeji del Río - Palmillas,CAPUFE Red FONADIN tarifas vigentes 2023,2023-11-15,416,alta,SCT 2026: 482
+228,Compostela,14,Chapalilla - Compostela,Chapalilla - Compostela,CAPUFE Red Propia tarifas vigentes 2023,2023-07-01,156,alta,SCT reporta 145 vigente desde 2016 (desactualizado)
+5,La Joya (plaza Zapotlanejo de RCO),29,Guadalajara - Zapotlanejo,Guadalajara - Zapotlanejo,SCT tarifa vigente,2026-04-13,251,alta,RCO 2026 plaza Zapotlanejo: 251
+435,Libramiento de La Piedad,225,Libramiento de la Piedad,Libramiento de la Piedad,SCT tarifa vigente,2026-04-13,184,alta,
+377,Vista Hermosa,49,Maravatío - Zapotlanejo,Vista Hermosa - La Barca,SCT tarifa vigente,2026-04-13,96,media,plaza de acceso; un camión que solo pasa por la troncal no la paga
+154,Vista Hermosa (Valle Hermoso A1),49,Maravatío - Zapotlanejo,Vista Hermosa - La Barca,SCT tarifa vigente,2026-04-13,96,media,mismo paso que la plaza 377
+9,Ocotlán,49,Maravatío - Zapotlanejo,La Barca - Zapotlanejo,SCT tarifa vigente,2026-04-13,533,media,RCO cobra en Ocotlán La Barca - Guadalajara (784) cuando el viaje sigue a Guadalajara
+127,Acatlán (sin nombre en OSM),27,Guadalajara - Colima,Acatlán - Atoyac,SCT tarifa vigente,2026-04-13,298,media,las tres plazas de la vía suman la tarifa completa (1044)
+463,Atoyac-Sayula (sin nombre en OSM),27,Guadalajara - Colima,Atoyac - Cd. Guzmán,SCT tarifa vigente,2026-04-13,223,media,
+299,Cd. Guzmán - El Trapiche (sin nombre en OSM),27,Guadalajara - Colima,Cd. Guzmán - El Trapiche,SCT tarifa vigente,2026-04-13,523,media,
+286,El Arenal,28,Guadalajara - Tepic,Ent. Ameca - Magdalena,SCT tarifa vigente,2026-04-13,413,media,los tramos de la vía no suman la tarifa completa (1419)
+334,Plan de Barrancas,28,Guadalajara - Tepic,Magdalena - Ixtlán del Río,SCT tarifa vigente,2026-04-13,274,media,la plaza 271 (Plan de Barrancas Cuerpo A) queda sin tarifa para no cobrar dos veces
+120,Tequepexpan,28,Guadalajara - Tepic,Ixtlán del Río - Tequepexpan,SCT tarifa vigente,2026-04-13,139,media,

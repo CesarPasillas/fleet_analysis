@@ -45,3 +45,5 @@ fleet_analysis_v2/
 !backend/data/routes_training.csv
 !backend/data/route_geometry_training.csv
 !backend/data/route_geometry_training_batch.csv
+# Relación plaza de cobro → tramo y tarifa (Caso 6), revisada a mano
+!backend/scripts/casetas_plaza_tarifa.csv
