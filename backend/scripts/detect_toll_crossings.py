@@ -39,7 +39,8 @@ segmentos entre posiciones consecutivas, interpolando en el tiempo:
    Certeza: la de la salida si el destino sale de la carretera, baja si sale
    solo del rumbo. Cada sentido de la plaza se nombra con su destino más frecuente.
 8. Costo: tarifa del tramo que cobra la plaza (casetas_plaza_tarifa.csv,
-   relación revisada a mano con tarifas de CAPUFE y de la SCT) para la categoría
+   relación revisada a mano con tarifas de CAPUFE y de la SCT; para las demás
+   plazas, data/casetas/plaza_tarifa_auto.csv de build_plaza_tariffs.py) para la categoría
    VEHICLE_CLASS. Sin relación, el importe queda indeterminado. Si la tarifa
    disponible entró en vigor después del cruce, el importe se marca así porque
    el documento pide la tarifa vigente en la fecha del cruce. No hay
@@ -588,6 +589,11 @@ def write_map(ev: pd.DataFrame, plazas: pd.DataFrame, elements: pd.DataFrame, pa
 
 def attach_costs(ev: pd.DataFrame) -> pd.DataFrame:
     tariffs = pd.read_csv(PLAZA_TARIFFS)
+    auto_path = OUT_DIR / "plaza_tarifa_auto.csv"
+    if auto_path.exists():
+        # relación automática (build_plaza_tariffs.py) solo para plazas sin relación revisada a mano
+        auto = pd.read_csv(auto_path)
+        tariffs = pd.concat([tariffs, auto[~auto["plaza_id"].isin(tariffs["plaza_id"])][tariffs.columns]])
     tariffs = tariffs.rename(columns={"tramo": "tarifa_tramo", "fuente": "tarifa_fuente",
                                       "vigente_desde": "tarifa_vigente_desde", "confianza": "tarifa_confianza",
                                       VEHICLE_CLASS: "importe_estimado"})
