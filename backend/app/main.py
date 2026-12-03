@@ -36,7 +36,7 @@ from app.eventtype_reader import get_eventtype_csv_path
 from app.ml.model import RouteMLService
 from app.route_learning import build_route_learning_model, predict_destination
 from app.route_stop_patterns import build_route_stop_patterns, evaluate_route_trips, assign_stops_to_routes
-from app.route_duration_patterns import build_route_duration_patterns, flag_atypical_duration
+from app.route_duration_patterns import build_route_duration_patterns, evaluate_route_durations
 from app.pos_reader import get_pos_directory, list_pos_csv_files
 from app.route_detection import detect_routes_by_asset_client
 from app.route_cache import get_cached_routes, store_cached_routes, clear_route_cache, coverage_cache_info
@@ -240,11 +240,12 @@ def duration_patterns(
     min_trips_for_pattern: int = 3,
 ) -> dict:
     """
-    Caso 5 (demoras anómalas): aprende, por cada ruta habitual del asset (misma
-    agrupación origen/destino que el Caso 3/4), el tiempo normal de recorrido
-    (media, mediana, desviación estándar, percentiles) tras filtrar recorridos
-    atípicos previos (IQR). Unidad de análisis: assetId + clientId + ruta (sin
-    driverId ni segmentación por día/hora — ver route_duration_patterns.py).
+    Caso 3 (demoras anómalas en rutas; antes Caso 5): describe, por cada ruta habitual
+    del asset (misma agrupación origen/destino que el Caso 4), el tiempo de recorrido
+    (mediana y percentiles) y su reparto en detenido, circulación lenta, circulación y
+    no clasificable. Los viajes incompletos no forman parte del patrón; los largos sí.
+    Unidad de análisis: assetId + clientId + ruta (sin driverId ni segmentación por
+    día/hora — ver route_duration_patterns.py).
     """
     detection = _get_or_detect_routes(asset_id, client_id, date_from, date_to)
     routes = detection.get("complete_routes") or []
@@ -252,6 +253,8 @@ def duration_patterns(
         routes, origin_radius_km=origin_radius_km, dest_radius_km=dest_radius_km,
         min_trips_for_pattern=min_trips_for_pattern,
     )
+    for pattern in model["route_patterns"]:
+        pattern.pop("breakdowns", None)
     return {"asset_id": asset_id, "client_id": client_id, "driver_id": None, **model}
 
 
@@ -270,11 +273,15 @@ def duration_anomalies(
     origin_radius_km: float = 8.0,
     dest_radius_km: float = 8.0,
     min_trips_for_pattern: int = 3,
+    min_reference_trips: int = 4,
 ) -> dict:
     """
-    Caso 5: evalúa cada viaje histórico de cada ruta habitual contra el tiempo
-    normal de esa ruta y devuelve los viajes con demora anómala (% sobre el
-    promedio, severidad).
+    Caso 3: evalúa cada viaje completo de cada ruta habitual contra los demás viajes de
+    esa ruta (el evaluado se excluye de su referencia) y devuelve los viajes con demora
+    elevada (> P95, o p75+1.5·IQR con poco historial) o extrema (> P99, o p75+3·IQR),
+    con el exceso sobre la mediana y el motivo (detención, circulación lenta o datos
+    insuficientes). Las rutas con menos de min_reference_trips viajes de referencia no
+    se evalúan.
     """
     detection = _get_or_detect_routes(asset_id, client_id, date_from, date_to)
     routes = detection.get("complete_routes") or []
@@ -284,11 +291,13 @@ def duration_anomalies(
     )
 
     alerts: list[dict] = []
+    evaluated = 0
     for pattern in model["route_patterns"]:
-        for route_idx in pattern["route_indices"]:
+        results = evaluate_route_durations(pattern, routes, min_reference_trips=min_reference_trips)
+        evaluated += len(results)
+        for route_idx, flag in results:
             route = routes[route_idx]
-            flag = flag_atypical_duration(pattern, route)
-            if flag is None or not flag["is_delayed"]:
+            if not flag["is_delayed"]:
                 continue
             alerts.append({
                 "route_index": route_idx,
@@ -300,11 +309,15 @@ def duration_anomalies(
                 **flag,
             })
 
-    alerts.sort(key=lambda a: (-{"alta": 2, "media": 1}[a["severity"]], -(a["z_score"] or 0)))
+    alerts.sort(key=lambda a: (-{"extrema": 2, "elevada": 1}[a["severity"]], -a["excess_hours"]))
+    for pattern in model["route_patterns"]:
+        pattern.pop("breakdowns", None)
     return {
         "asset_id": asset_id, "client_id": client_id, "driver_id": None,
         "total_route_groups": model["total_route_groups"],
-        "total_trips_evaluated": sum(p["total_trips"] for p in model["route_patterns"]),
+        "total_trips_evaluated": evaluated,
+        "trips_without_reference": sum(p["total_trips"] for p in model["route_patterns"]) - evaluated,
+        "min_reference_trips": min_reference_trips,
         "delayed_trip_count": len(alerts),
         "route_patterns": model["route_patterns"],
         "alerts": alerts,

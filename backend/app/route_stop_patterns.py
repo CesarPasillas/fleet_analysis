@@ -31,7 +31,6 @@ from typing import Any
 import pandas as pd
 
 from app.asset_stop_profile import build_profile_from_stops, flag_atypical_stops
-from app.route_duration_patterns import _iqr_bounds
 from app.route_learning import cluster_points, extract_route_endpoints, is_meaningful_trip, label_route_patterns
 
 _DEFAULT_ORIGIN_RADIUS_KM = 8.0
@@ -40,6 +39,15 @@ _MIN_TRIPS_FOR_PATTERN = 3
 # Viajes de la misma ruta (sin contar el evaluado) necesarios para evaluar un viaje.
 # Con 2 la banda IQR y la secuencia típica salen de casi nada y todo parece atípico.
 _MIN_REFERENCE_TRIPS = 4
+_IQR_MULTIPLIER = 1.5
+
+
+def _iqr_bounds(values: pd.Series) -> tuple[float, float]:
+    q1, q3 = values.quantile(0.25), values.quantile(0.75)
+    iqr = q3 - q1
+    if iqr == 0:
+        return float(values.min()), float(values.max())
+    return float(q1 - _IQR_MULTIPLIER * iqr), float(q3 + _IQR_MULTIPLIER * iqr)
 
 
 def _haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:

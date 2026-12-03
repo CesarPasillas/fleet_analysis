@@ -93,19 +93,15 @@ sys.path.insert(0, str(ROOT / "backend"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from app.analytics_store import get_default_duckdb_path  # noqa: E402
+from app.time_breakdown import (  # noqa: E402
+    GAP_FLAG_S, MAX_SEGMENT_S, MIN_STOP_S, STOP_SPEED_KMH, STOP_TOL_M, stop_segments, time_breakdown,
+)
 from build_toll_catalog import EARTH_RADIUS_M, GEOFENCE_M, OUT_DIR, build_road_tree  # noqa: E402
 
 LOCAL_TZ = "America/Mexico_City"
 
 MAX_SPEED_KMH = 180.0        # saltos más rápidos que esto se descartan como ruido GPS
-MAX_SEGMENT_S = 20 * 60      # segmentos más largos son huecos de datos y no se usan
-GAP_FLAG_S = 5 * 60          # visita con un segmento más largo que esto = tiempos poco precisos
 CROSS_MAX_M = 250.0          # distancia máxima trayectoria-caseta para confirmar el cruce
-STOP_SPEED_KMH = 5.0         # caso 1: velocidad igual o cercana a cero
-STOP_TOL_M = 100.0           # caso 1: tolerancia de posición por variación del GPS
-MIN_STOP_S = 3 * 60          # caso 1: persistencia mínima (3-5 min)
-SLOW_KMH = 20.0              # caso 3: circulación lenta = movimiento por debajo de esto (promedio del segmento;
-                             # con una posición cada 1-2 min, un paso normal por la plaza promedia 30-60 km/h)
 EXIT_MAX_M = 30000.0         # seguimiento máximo después de la geocerca para identificar el ramal
 EXIT_HIGH_M = 20000.0        # recorrido observado para certeza alta de la carretera de salida
 EXIT_MID_M = 8000.0          # ... y para certeza media
@@ -260,8 +256,8 @@ def detect_crossings(track: pd.DataFrame, plazas: pd.DataFrame, elements: pd.Dat
             t_in = t[s_in] + u_in * seg_dt[s_in]
             t_out = t[s_out] + u_out * seg_dt[s_out]
 
-            stop_segs = _observed_stops(xy, t, s_in, s_out + 1)
-            breakdown = _time_breakdown(xy, t, run, stop_segs, t_in, t_out)
+            stop_segs = stop_segments(xy, t, s_in, s_out + 1)
+            breakdown = time_breakdown(xy, t, run, stop_segs, t_in, t_out)
             stop_s = breakdown["t_detenido_s"]
             # dónde ocurrió la detención: distancia de las posiciones detenidas a la caseta más cercana
             # (junto a la plaza = fila o cobro; lejos = parador, gasolinera u otra instalación)
@@ -336,47 +332,6 @@ def detect_crossings(track: pd.DataFrame, plazas: pd.DataFrame, elements: pd.Dat
                            for i in range(lo, min(hi, len(track) - 1) + 1)],
             })
     return events, visits
-
-
-def _observed_stops(xy, t, i0: int, i1: int) -> set[int]:
-    """Segmentos (índice del punto inicial) que forman paradas con los criterios del caso 1."""
-    stop_segs, i, n = set(), i0, len(t)
-    while i <= i1:
-        j = i + 1
-        while (j < n and t[j] - t[j - 1] <= MAX_SEGMENT_S
-               and np.hypot(*(xy[j] - xy[i])) <= STOP_TOL_M
-               and np.hypot(*(xy[j] - xy[j - 1])) / max(t[j] - t[j - 1], 1) * 3.6 < STOP_SPEED_KMH):
-            j += 1
-        # parada: del primer registro detenido (i) al primero en movimiento (j); si después
-        # viene un hueco o termina la trayectoria, hasta el último registro detenido (j - 1)
-        last = j if j < n and t[j] - t[j - 1] <= MAX_SEGMENT_S else j - 1
-        if j - 1 > i and t[last] - t[i] >= MIN_STOP_S:
-            stop_segs.update(range(i, last))
-            i = j
-        else:
-            i += 1
-    return stop_segs
-
-
-def _time_breakdown(xy, t, run: list[int], stop_segs: set[int], t_in: float, t_out: float) -> dict:
-    """Caso 3: reparte [t_in, t_out] en detenido, lento, circulación y no clasificable
-    (categorías excluyentes que suman el tiempo total)."""
-    out = {"t_detenido_s": 0.0, "t_lento_s": 0.0, "t_circulacion_s": 0.0, "t_no_clasificable_s": 0.0}
-    for s in run:
-        overlap = max(0.0, min(t[s + 1], t_out) - max(t[s], t_in))
-        if overlap == 0:
-            continue
-        dt = t[s + 1] - t[s]
-        if s in stop_segs:
-            key = "t_detenido_s"
-        elif dt > GAP_FLAG_S:
-            key = "t_no_clasificable_s"
-        elif np.hypot(*(xy[s + 1] - xy[s])) / max(dt, 1) * 3.6 < SLOW_KMH:
-            key = "t_lento_s"
-        else:
-            key = "t_circulacion_s"
-        out[key] += overlap
-    return {k: round(v) for k, v in out.items()}
 
 
 def _exit_road(track, xy, t, cum_m, start_idx, road_tree) -> dict:

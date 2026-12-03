@@ -5433,7 +5433,7 @@ if(bounds.length)map.fitBounds(L.latLngBounds(bounds),{padding:[30,30]});
 
             <div className="toolbar" style={{ marginTop: 16 }}>
               <button onClick={loadDurationAnomalies} disabled={durationAnomaliesLoading}>
-                {durationAnomaliesLoading ? 'Analizando tiempos de recorrido…' : '⏱ Demoras anómalas por ruta (Caso 5)'}
+                {durationAnomaliesLoading ? 'Analizando tiempos de recorrido…' : '⏱ Demoras anómalas por ruta (Caso 3)'}
               </button>
             </div>
 
@@ -5446,10 +5446,16 @@ if(bounds.length)map.fitBounds(L.latLngBounds(bounds),{padding:[30,30]});
                   </span>
                 </h3>
                 <p className="subtitle">
-                  Aprende el tiempo normal de recorrido (media, desviación estándar, percentiles) para cada ruta
-                  habitual de este asset ({durationAnomaliesData.total_route_groups} rutas con suficiente historial),
-                  filtrando primero recorridos atípicos previos, y marca los viajes cuya duración excede la banda
-                  de normalidad (2 desviaciones estándar sobre el promedio).
+                  Cada viaje se compara con los demás viajes de su ruta habitual
+                  ({durationAnomaliesData.total_route_groups} rutas; el viaje evaluado no forma parte de su propia
+                  referencia). Demora elevada: más que el P95 de la referencia (o p75 + 1.5·IQR con menos de 20 viajes);
+                  extrema: más que el P99 (o p75 + 3·IQR). El motivo compara el tiempo detenido, en circulación lenta
+                  y sin datos con los de la referencia. Los viajes largos no se descartan; los incompletos (más de la
+                  mitad del tiempo sin datos) no se evalúan.
+                  {durationAnomaliesData.trips_without_reference > 0 && (
+                    <> {durationAnomaliesData.trips_without_reference} viajes quedaron sin evaluar por tener menos
+                    de {durationAnomaliesData.min_reference_trips} viajes de referencia.</>
+                  )}
                 </p>
                 {durationAnomaliesData.route_patterns?.length > 0 && (
                   <div className="table-scroll" style={{ marginBottom: 12 }}>
@@ -5458,9 +5464,11 @@ if(bounds.length)map.fitBounds(L.latLngBounds(bounds),{padding:[30,30]});
                         <tr>
                           <th>Ruta</th>
                           <th>Viajes</th>
-                          <th>Promedio</th>
                           <th>Mediana</th>
-                          <th>Banda normal</th>
+                          <th>p25–p75</th>
+                          <th>P95</th>
+                          <th>Detenido (mediana)</th>
+                          <th>Lento (mediana)</th>
                         </tr>
                       </thead>
                       <tbody>
@@ -5468,9 +5476,11 @@ if(bounds.length)map.fitBounds(L.latLngBounds(bounds),{padding:[30,30]});
                           <tr key={`${p.origin_cluster_id}-${p.destination_cluster_id}`}>
                             <td style={{ whiteSpace: 'normal', minWidth: 220 }}>{routeLabel(p)}</td>
                             <td>{p.total_trips}</td>
-                            <td>{p.duration_stats.mean_hours.toFixed(2)} h</td>
                             <td>{p.duration_stats.median_hours.toFixed(2)} h</td>
-                            <td style={{ fontSize: 11 }}>{p.normal_band_hours[0].toFixed(2)}–{p.normal_band_hours[1].toFixed(2)} h</td>
+                            <td style={{ fontSize: 11 }}>{p.duration_stats.p25_hours.toFixed(2)}–{p.duration_stats.p75_hours.toFixed(2)} h</td>
+                            <td>{p.duration_stats.p95_hours.toFixed(2)} h</td>
+                            <td>{p.median_breakdown_hours.detenido != null ? `${p.median_breakdown_hours.detenido.toFixed(2)} h` : '—'}</td>
+                            <td>{p.median_breakdown_hours.lento != null ? `${p.median_breakdown_hours.lento.toFixed(2)} h` : '—'}</td>
                           </tr>
                         ))}
                       </tbody>
@@ -5486,8 +5496,10 @@ if(bounds.length)map.fitBounds(L.latLngBounds(bounds),{padding:[30,30]});
                           <th>Inicio del viaje</th>
                           <th>Severidad</th>
                           <th>Duración</th>
-                          <th>Esperado</th>
-                          <th>% sobre promedio</th>
+                          <th>Mediana · umbral</th>
+                          <th>Exceso</th>
+                          <th>Motivo</th>
+                          <th>Detenido · lento · sin datos</th>
                         </tr>
                       </thead>
                       <tbody>
@@ -5496,11 +5508,13 @@ if(bounds.length)map.fitBounds(L.latLngBounds(bounds),{padding:[30,30]});
                             <td style={{ whiteSpace: 'normal', minWidth: 220 }}>{routeLabel(a)}</td>
                             <td style={{ fontSize: 11 }}>{a.start_timestamp ? new Date(a.start_timestamp).toLocaleString('es-MX') : '—'}</td>
                             <td>
-                              <span className={a.severity === 'alta' ? 'warning' : ''}>{a.severity}</span>
+                              <span className={a.severity === 'extrema' ? 'warning' : ''}>{a.severity}</span>
                             </td>
                             <td><strong>{a.duration_hours.toFixed(2)} h</strong></td>
-                            <td style={{ fontSize: 11 }}>{a.expected_mean_hours.toFixed(2)} h (banda {a.normal_band_hours[0].toFixed(2)}–{a.normal_band_hours[1].toFixed(2)})</td>
-                            <td>{a.pct_over_average != null ? `+${a.pct_over_average}%` : '—'}</td>
+                            <td style={{ fontSize: 11 }}>{a.median_hours.toFixed(2)} h · {a.high_threshold_hours.toFixed(2)} h ({a.threshold_method}, {a.reference_trips} viajes)</td>
+                            <td>+{a.excess_hours.toFixed(2)} h{a.pct_over_median != null ? ` (+${a.pct_over_median}%)` : ''}</td>
+                            <td style={{ whiteSpace: 'normal', minWidth: 140 }}>{a.motive}</td>
+                            <td style={{ fontSize: 11 }}>{a.breakdown_hours.detenido.toFixed(2)} · {a.breakdown_hours.lento.toFixed(2)} · {a.breakdown_hours.no_clasificable.toFixed(2)} h</td>
                           </tr>
                         ))}
                       </tbody>
