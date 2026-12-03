@@ -11,6 +11,7 @@ from pathlib import Path
 import pandas as pd
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import HTMLResponse
 from dotenv import load_dotenv
 
 from app.analytics_store import (
@@ -40,6 +41,10 @@ from app.route_duration_patterns import build_route_duration_patterns, evaluate_
 from app.pos_reader import get_pos_directory, list_pos_csv_files
 from app.route_detection import detect_routes_by_asset_client
 from app.route_cache import get_cached_routes, store_cached_routes, clear_route_cache, coverage_cache_info
+from app.toll_service import (
+    get_catalog as toll_catalog, get_map_html as toll_map_html, get_result as toll_result,
+    get_status as toll_status, list_results as toll_results, start_job as toll_start_job,
+)
 from app.route_summary import get_fleet_summary, get_client_summary, get_fleet_heatmap, get_client_assets, get_signal_loss_coverage
 from app.schemas import (
     BackendFilesResponse,
@@ -1169,3 +1174,64 @@ def clear_route_detect_cache(asset_id: int | None = None, client_id: int | None 
         _ROUTE_DETECT_CACHE.clear()
         disk_removed = clear_route_cache()
     return {"memory_cleared": mem_removed, "disk_cleared": disk_removed}
+
+
+# ── Casetas de peaje (caso 6) y aduanas (caso 3) ──────────────────────────────
+
+@app.get("/tolls/catalog")
+def tolls_catalog(tipo: str = "casetas") -> dict:
+    """Plazas del catálogo OSM (casetas o aduanas) con su exposición de flota y si tienen tarifa."""
+    if tipo not in ("casetas", "aduanas"):
+        raise HTTPException(status_code=400, detail="tipo debe ser casetas o aduanas")
+    return toll_catalog(tipo)
+
+
+@app.get("/tolls/results")
+def tolls_results() -> dict:
+    """Resultados de cruces ya calculados (por la app o por backend/scripts/detect_toll_crossings.py)."""
+    return {"results": toll_results()}
+
+
+@app.post("/tolls/crossings/compute")
+def tolls_compute(
+    tipo: str = "casetas",
+    client_id: int | None = None,
+    asset_ids: str | None = None,
+    plaza_id: int | None = None,
+    max_assets: int | None = None,
+) -> dict:
+    """Lanza en segundo plano la detección de cruces de uno o varios assets de un cliente
+    (asset_ids separados por comas) o de todos los vehículos de una plaza, y las demoras del caso 3."""
+    try:
+        ids = [int(x) for x in asset_ids.split(",") if x.strip()] if asset_ids else None
+        return toll_start_job(tipo, client_id, ids, plaza_id, max_assets)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/tolls/crossings/status")
+def tolls_status(label: str) -> dict:
+    return toll_status(label)
+
+
+@app.get("/tolls/crossings")
+def tolls_crossings(label: str) -> dict:
+    """Cruces, resumen por plaza y sentido, comparación entre vehículos, viajes, costo
+    estimado y demoras anómalas (caso 3) de un resultado ya calculado."""
+    try:
+        return toll_result(label)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@app.get("/tolls/crossings/map", response_class=HTMLResponse)
+def tolls_map(label: str) -> HTMLResponse:
+    """Mapa de cruces (geocerca, trayectoria y marcas de entrada, cruce y salida)."""
+    try:
+        return HTMLResponse(toll_map_html(label))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc

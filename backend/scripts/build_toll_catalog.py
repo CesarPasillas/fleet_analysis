@@ -33,17 +33,13 @@ import duckdb
 import numpy as np
 import pandas as pd
 import requests
-from scipy.spatial import cKDTree
 from sklearn.cluster import DBSCAN
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "backend"))
 
 from app.analytics_store import get_default_duckdb_path  # noqa: E402
-from app.route_detection import _parse_linestring_wkt  # noqa: E402
-
-EARTH_RADIUS_M = 6371000.0
-OUT_DIR = ROOT / "data" / "casetas"
+from app.toll_crossings import EARTH_RADIUS_M, GEOFENCE_M, OUT_DIR, _to_xy, build_road_tree  # noqa: E402
 
 OVERPASS_URLS = (
     "https://overpass-api.de/api/interpreter",
@@ -70,16 +66,8 @@ out center tags;
 """
 
 PLAZA_EPS_M = 400.0          # elementos a menos de esto forman la misma plaza
-GEOFENCE_M = 2000.0          # geocerca del documento (radio 2 km)
 ROAD_MAX_DIST_M = 500.0      # carretera más lejana que esto no se asocia
-ROAD_DENSIFY_M = 100.0
 GRID_DEG = 0.02              # celda para el conteo de posiciones (~2.2 km)
-
-
-def _to_xy(lat: np.ndarray, lon: np.ndarray, lat0: float = 23.0) -> np.ndarray:
-    """Proyección equirectangular en metros (suficiente para distancias de pocos km)."""
-    k = np.pi / 180.0 * EARTH_RADIUS_M
-    return np.column_stack([lon * k * np.cos(np.radians(lat0)), lat * k])
 
 
 def fetch_overpass(cache: Path, refresh: bool, tipo: str = "casetas") -> list[dict]:
@@ -157,31 +145,6 @@ def build_plazas(el: pd.DataFrame, id_offset: int = 0) -> pd.DataFrame:
             "osm_ids": ";".join(f"{t[0]}{i}" for t, i in zip(grp["osm_type"], grp["osm_id"])),
         })
     return pd.DataFrame(plazas)
-
-
-def build_road_tree(con: duckdb.DuckDBPyConnection) -> tuple[cKDTree, list[tuple], float]:
-    """Árbol con los puntos (densificados) de carreteras_raw.
-
-    Devuelve (árbol, (p_ruta, name, dataset) de cada punto, lat0 de la proyección).
-    """
-    roads = con.execute(
-        "SELECT p_ruta, name, dataset, geometry FROM carreteras_raw WHERE geometry LIKE 'LINESTRING%'"
-    ).fetchall()
-    pts, idx = [], []
-    for i, (_, _, _, wkt) in enumerate(roads):
-        coords = _parse_linestring_wkt(wkt)  # [(lat, lon), ...]
-        if len(coords) < 2:
-            continue
-        arr = np.array(coords, dtype=float)
-        xy = _to_xy(arr[:, 0], arr[:, 1])
-        for a, b in zip(xy[:-1], xy[1:]):
-            n = max(1, int(np.hypot(*(b - a)) // ROAD_DENSIFY_M))
-            for t in np.linspace(0, 1, n, endpoint=False):
-                pts.append(a + (b - a) * t)
-                idx.append(i)
-        pts.append(xy[-1])
-        idx.append(i)
-    return cKDTree(np.array(pts)), [roads[i][:3] for i in idx], 23.0
 
 
 def attach_roads(plazas: pd.DataFrame, con: duckdb.DuckDBPyConnection) -> pd.DataFrame:

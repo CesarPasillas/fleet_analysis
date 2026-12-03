@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import TollsPanel from './components/TollsPanel.jsx'
 
 const API_BASE = import.meta.env.VITE_API_BASE || 'http://127.0.0.1:8000'
 
@@ -4421,6 +4422,15 @@ renderList(allRoads);
         <button
           type="button"
           role="tab"
+          aria-selected={activeMenu === 'casetas'}
+          className={`menu-tab ${activeMenu === 'casetas' ? 'active' : ''}`}
+          onClick={() => setActiveMenu('casetas')}
+        >
+          Casetas y aduanas
+        </button>
+        <button
+          type="button"
+          role="tab"
           aria-selected={activeMenu === 'administracion'}
           className={`menu-tab ${activeMenu === 'administracion' ? 'active' : ''}`}
           onClick={() => setActiveMenu('administracion')}
@@ -5368,8 +5378,8 @@ if(bounds.length)map.fitBounds(L.latLngBounds(bounds),{padding:[30,30]});
                 <p className="subtitle">
                   {learnedRoutesData.total_routes_used} de {learnedRoutesData.total_routes_input} recorridos agrupados por
                   origen/destino (radio {learnedRoutesData.origin_radius_km} km). El "punto de control" es la carretera
-                  compartida por los recorridos hacia distintos destinos desde ese origen — proxy de caseta, ya que no hay
-                  dataset real de casetas. Cada lugar tiene un número (desde 1) que es el mismo si aparece como
+                  compartida por los recorridos hacia distintos destinos desde ese origen; es una aproximación que no
+                  usa casetas reales (los cruces por casetas del catálogo OSM están en la pestaña Casetas y aduanas). Cada lugar tiene un número (desde 1) que es el mismo si aparece como
                   origen o como destino; el nombre viene de OpenStreetMap.
                 </p>
                 {learnedRoutesData.origins?.length > 0 ? (
@@ -6702,6 +6712,8 @@ if(bounds.length)map.fitBounds(L.latLngBounds(bounds),{padding:[30,30]});
           })()}
         </section>
       )}
+
+      {activeMenu === 'casetas' && <TollsPanel apiBase={API_BASE} />}
 
       {activeMenu === 'administracion' && (
         <section className="card">

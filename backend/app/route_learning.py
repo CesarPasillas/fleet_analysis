@@ -10,9 +10,9 @@ caso de estudio. Este módulo implementa esa fase faltante:
      origen y destino (clustering geográfico, no por igualdad exacta de coordenadas).
   2. Para cada origen aprendido, identifica un "punto de control" (proxy de caseta):
      la carretera de `inferred_roads` que comparten los recorridos hacia >=2 destinos
-     distintos desde ese origen — no hay dataset real de casetas, así que se usa la
-     carretera compartida más frecuente como señal de "el vehículo va por esta familia
-     de rutas".
+     distintos desde ese origen; se usa la carretera compartida más frecuente como señal
+     de "el vehículo va por esta familia de rutas". Es anterior al catálogo de casetas
+     reales (app/toll_crossings.py) y no lo usa.
   3. Dado un origen conocido y las carreteras ya recorridas en el viaje en curso,
      predice la distribución de destinos históricos (ver ejemplo Orizaba -> Caseta
      Esperanza -> {Puebla 48.9%, CDMX 34.8%, Veracruz 16.3%} del caso de estudio).

@@ -7,7 +7,7 @@ horario, día de la semana, tipo de unidad y conductor. El dataset no tiene driv
 dataset (decenas, no miles), segmentar además por día/hora dejaría muy pocas muestras
 por grupo. Por eso el patrón se aprende por ruta (assetId + clientId + ruta) sin esa
 segmentación adicional. Las casetas y aduanas del mismo caso se analizan en
-backend/scripts/detect_toll_delays.py.
+backend/app/toll_delays.py.
 
 Fases (ver caso de estudio):
   1. Agrupa los recorridos históricos del asset en "rutas habituales" (reutiliza el

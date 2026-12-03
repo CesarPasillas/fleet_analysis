@@ -40,10 +40,9 @@ import numpy as np
 import pandas as pd
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(ROOT / "backend"))
 
-from build_toll_catalog import OUT_DIR  # noqa: E402
-from detect_toll_crossings import PLAZA_TARIFFS, _norm  # noqa: E402
+from app.toll_crossings import OUT_DIR, PLAZA_TARIFFS, _norm  # noqa: E402
 
 CORRIDOR_MIN_M = 4000.0
 CORRIDOR_FRAC = 0.15
