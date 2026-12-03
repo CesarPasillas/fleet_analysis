@@ -55,6 +55,7 @@
       <div class="row">
         <label class="chk"><input type="checkbox" id="fStop"> solo con detención</label>
         <label class="chk"><input type="checkbox" id="fPrecise"> solo tiempos precisos</label>
+        <label class="chk"><input type="checkbox" id="fSlow"> solo lentos</label>
       </div>
       <div class="stats" id="stats"></div>
     </header>
@@ -105,7 +106,7 @@ let current = [];
 function render() {
   const pid = $('fPlaza').value, sen = $('fSentido').value;
   current = DATA.events.filter(e => (!pid || e.plaza_id == pid) && (!sen || e.sentido === sen)
-    && (!$('fStop').checked || e.detencion_s > 0) && (!$('fPrecise').checked || precise(e)));
+    && (!$('fStop').checked || e.detencion_s > 0) && (!$('fPrecise').checked || precise(e)) && (!$('fSlow').checked || e.cruce_lento));
   const good = current.filter(precise);
   $('stats').textContent = `${current.length} cruces · ${new Set(current.map(e => e.assetId)).size} assets · ` +
     `mediana entorno ${fmtMin(median(good.map(e => e.entorno_s)))} · mediana aproximación ${fmtMin(median(good.map(e => e.aproximacion_espera_s)))}` +
@@ -114,7 +115,7 @@ function render() {
       <td>${e.t_cross.slice(0, 16)}</td><td>${e.assetId}</td>
       <td class="name">${e.name || 'Plaza ' + e.plaza_id}</td>
       <td><span class="badge" style="background:${sentidoColor[e.plaza_id + '|' + e.sentido]}">${e.sentido}</span></td>
-      <td class="num">${fmtMin(e.entorno_s)}${precise(e) ? '' : ' <span class="flag">*</span>'}</td>
+      <td class="num">${e.cruce_lento ? '⚠ ' : ''}${fmtMin(e.entorno_s)}${precise(e) ? '' : ' <span class="flag">*</span>'}</td>
       <td class="num">${e.detencion_s ? fmtMin(e.detencion_s) : '–'}</td></tr>`).join('');
   if (pid) { const p = DATA.plazas[pid]; layer.clearLayers(); drawPlaza(p); map.setView([p.lat, p.lon], 13); }
 }
@@ -144,6 +145,8 @@ function show(i) {
   map.fitBounds(L.latLngBounds(pts.concat([[p.lat, p.lon]])).pad(0.15));
   const flags = [];
   if (e.estancia_larga) flags.push('estancia larga (detenido > 1 h): no cuenta en medianas');
+  if (e.cruce_lento) flags.push(`cruce lento: ${fmtMin(e.entorno_s)} contra mediana ${fmtMin(e.entorno_ref_mediana)} de ${e.n_ref} cruces de la misma plaza y sentido (umbral ${fmtMin(e.entorno_ref_umbral)})`);
+  if (e.cruce_dudoso) flags.push(`cruce dudoso: la trayectoria pasa a ${e.cross_dist_m} m de la caseta (posible rampa o vía paralela)`);
   if (e.estado_registro !== 'completo') flags.push(`registro ${e.estado_registro}: entrada ${e.estado_entrada}, cruce ${e.estado_cruce}, salida ${e.estado_salida}`);
   if (e.max_segment_s > DATA.gap_flag_s) flags.push(`hueco de ${Math.round(e.max_segment_s / 60)} min entre posiciones`);
   $('detail').innerHTML = `<h2>${e.name || 'Plaza ' + e.plaza_id} · ${e.sentido}</h2><dl>
@@ -168,7 +171,7 @@ function show(i) {
 
 $('rows').addEventListener('click', ev => { const tr = ev.target.closest('tr.r'); if (tr) show(+tr.dataset.i); });
 $('fPlaza').addEventListener('change', () => { refreshSentidos(); render(); });
-for (const id of ['fSentido', 'fStop', 'fPrecise']) $(id).addEventListener('change', render);
+for (const id of ['fSentido', 'fStop', 'fPrecise', 'fSlow']) $(id).addEventListener('change', render);
 refreshSentidos();
 if (plazaIds.length === 1) $('fPlaza').value = plazaIds[0];
 render();

@@ -47,10 +47,17 @@ segmentos entre posiciones consecutivas, interpolando en el tiempo:
 
 Modos:
   --client-id C --asset-id A   todas las casetas por las que pasó una pareja
+                               (A puede ser una lista separada por comas)
   --plaza-id P [--max-assets N] todos los vehículos que pasaron por una plaza
 
 Con --viajes (viajes.csv de detect_route_turnarounds.py) cada cruce se liga a su
 viaje base→base y se escribe viajes_casetas.csv (casetas cruzadas por viaje).
+
+Comparación histórica: un cruce es lento si su tiempo en el entorno supera
+p75 + SLOW_IQR_K·IQR de los demás cruces precisos de la misma plaza y sentido
+(mínimo SLOW_MIN_REF). Un cruce cuya trayectoria pasa a más de DOUBT_DIST_M de
+la caseta se marca como dudoso y no entra en las referencias. Con varios assets
+se escribe comparacion_assets.csv (tiempo respecto a la flota, lentos, costo).
 
 Salida (data/casetas/<etiqueta>/): cruces.csv (uno por evento),
 resumen_plaza_sentido.csv (mediana y rango intercuartil por plaza y sentido) y
@@ -93,6 +100,9 @@ EXIT_HIGH_M = 20000.0        # recorrido observado para certeza alta de la carre
 EXIT_MID_M = 8000.0          # ... y para certeza media
 EXIT_SETTLE_POINTS = 3       # posiciones seguidas en la misma carretera para darla por tomada
 ROAD_MATCH_M = 300.0
+DOUBT_DIST_M = 100.0         # trayectoria a más de esto de la caseta = cruce dudoso (rampa o vía paralela)
+SLOW_MIN_REF = 8             # cruces de referencia mínimos por plaza y sentido para marcar un cruce lento
+SLOW_IQR_K = 1.5             # lento = entorno > p75 + k·IQR de los demás cruces de la plaza y sentido
 LONG_STAY_S = 60 * 60        # detención mayor dentro de la geocerca = estancia, no tiempo de cruce
 PLAZA_BBOX_DEG = 0.02        # modo --plaza-id: caja para elegir los assets que pasan por la plaza (~2 km)
 TRACK_BBOX_DEG = 0.3         # ... y caja de las posiciones que se cargan de esos assets (~33 km, cubre EXIT_MAX_M)
@@ -479,15 +489,63 @@ def assign_direction(events: pd.DataFrame, plazas: pd.DataFrame, localities: pd.
     return events
 
 
+def flag_slow(ev: pd.DataFrame) -> pd.DataFrame:
+    """Comparación histórica: cada cruce contra los demás cruces precisos de su plaza y
+    sentido (sin incluirse a sí mismo, como en el caso 4), con mediana y rango intercuartil."""
+    ev = ev.copy()
+    ev["cruce_dudoso"] = ev["cross_dist_m"] > DOUBT_DIST_M
+    usable = (ev["estado_registro"] == "completo") & ~ev["estancia_larga"] & ~ev["cruce_dudoso"]
+    for col in ("entorno_ref_mediana", "entorno_ref_umbral", "n_ref"):
+        ev[col] = np.nan
+    ev["cruce_lento"] = False
+    for _, g in ev.groupby(["plaza_id", "sentido"]):
+        ref_all = g[usable.loc[g.index]]
+        for i in g.index:
+            if pd.isna(ev.at[i, "entorno_s"]):
+                continue
+            ref = ref_all["entorno_s"].drop(i, errors="ignore").astype(float)
+            if len(ref) < SLOW_MIN_REF:
+                continue
+            p25, p50, p75 = np.percentile(ref, [25, 50, 75])
+            ev.at[i, "entorno_ref_mediana"] = p50
+            ev.at[i, "entorno_ref_umbral"] = p75 + SLOW_IQR_K * (p75 - p25)
+            ev.at[i, "n_ref"] = len(ref)
+            ev.at[i, "cruce_lento"] = bool(ev.at[i, "entorno_s"] > ev.at[i, "entorno_ref_umbral"])
+    return ev
+
+
+def compare_assets(ev: pd.DataFrame) -> pd.DataFrame:
+    """Una fila por vehículo: cuánto tarda en las casetas respecto a la flota y cuánto paga."""
+    rows = []
+    for (cid, aid), g in ev.groupby(["clientId", "assetId"]):
+        ref = g[g["entorno_ref_mediana"].notna()]
+        rows.append({
+            "clientId": cid, "assetId": aid, "n_cruces": len(g), "n_plazas": g["plaza_id"].nunique(),
+            "n_cruces_comparables": len(ref),
+            "entorno_vs_flota_mediana": round(float((ref["entorno_s"] / ref["entorno_ref_mediana"]).median()), 2)
+            if len(ref) else np.nan,
+            "cruces_lentos": int(g["cruce_lento"].sum()),
+            "pct_lentos": round(100 * g["cruce_lento"].sum() / len(ref), 1) if len(ref) else np.nan,
+            "min_detenido_en_casetas": round(g.loc[~g["estancia_larga"], "detencion_s"].sum() / 60, 1),
+            "estancias_largas": int(g["estancia_larga"].sum()),
+            "cruces_dudosos": int(g["cruce_dudoso"].sum()),
+            "importe_estimado": float(g["importe_estimado"].sum()),
+            "cruces_sin_tarifa": int((g["estado_importe"] == "indeterminado").sum()),
+        })
+    return pd.DataFrame(rows)
+
+
 def summarize(events: pd.DataFrame, plazas: pd.DataFrame) -> pd.DataFrame:
     def q(s, p):
         return float(np.percentile(s, p)) if len(s) else np.nan
 
     rows = []
     for (pid, sentido), g in events.groupby(["plaza_id", "sentido"]):
-        good = g[(g["estado_registro"] == "completo") & ~g["estancia_larga"]]
+        good = g[(g["estado_registro"] == "completo") & ~g["estancia_larga"] & ~g["cruce_dudoso"]]
         row = {"plaza_id": pid, "sentido": sentido, "n_cruces": len(g), "n_cruces_precisos": len(good),
-               "n_assets": g["assetId"].nunique()}
+               "n_assets": g["assetId"].nunique(), "n_lentos": int(g["cruce_lento"].sum()),
+               "n_dudosos": int(g["cruce_dudoso"].sum()),
+               "cross_dist_m_mediana": float(g["cross_dist_m"].median())}
         for col in ("entorno_s", "aproximacion_espera_s", "detencion_s"):
             row[f"{col}_mediana"] = q(good[col], 50)
             row[f"{col}_p25"] = q(good[col], 25)
@@ -515,7 +573,8 @@ def write_map(ev: pd.DataFrame, plazas: pd.DataFrame, elements: pd.DataFrame, pa
             "n_points_inside", "max_segment_s", "estado_registro", "estado_entrada", "estado_cruce",
             "estado_salida", "estancia_larga", "max_server_delay_s", "exit_road", "secuencia_salida",
             "km_observados_salida", "certeza_salida", "destinos_posibles", "destino_metodo", "certeza_destino",
-            "plazas_alternas", "viaje_n", "categoria_vehicular", "tarifa_tramo", "tarifa_fuente",
+            "plazas_alternas", "viaje_n", "cruce_dudoso", "cruce_lento", "entorno_ref_mediana",
+            "entorno_ref_umbral", "n_ref", "categoria_vehicular", "tarifa_tramo", "tarifa_fuente",
             "tarifa_vigente_desde", "tarifa_confianza", "importe_estimado", "estado_importe",
             "_entry_pt", "_cross_pt", "_exit_pt", "_track"]
     records = json.loads(shown.reindex(columns=cols).to_json(orient="records"))
@@ -596,7 +655,8 @@ def load_positions(con, where: str, params: list) -> pd.DataFrame:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--client-id", type=int)
-    parser.add_argument("--asset-id", type=int)
+    parser.add_argument("--asset-id", type=lambda v: [int(x) for x in v.split(",")],
+                        help="uno o varios assets separados por comas")
     parser.add_argument("--plaza-id", type=int)
     parser.add_argument("--max-assets", type=int, default=None,
                         help="modo --plaza-id: limitar a los N assets con más posiciones junto a la plaza")
@@ -605,8 +665,8 @@ def main() -> None:
                              "docs/rutas_<cliente>_<asset>/viajes.csv si existe)")
     args = parser.parse_args()
     if args.viajes is None and args.client_id is not None and args.asset_id is not None:
-        default = ROOT / "docs" / f"rutas_{args.client_id}_{args.asset_id}" / "viajes.csv"
-        args.viajes = default if default.exists() else None
+        default = ROOT / "docs" / f"rutas_{args.client_id}_{args.asset_id[0]}" / "viajes.csv"
+        args.viajes = default if len(args.asset_id) == 1 and default.exists() else None
 
     plazas, elements = load_catalog()
     con = duckdb.connect(str(get_default_duckdb_path()), read_only=True)
@@ -632,8 +692,9 @@ def main() -> None:
         )
         plaza_ids = [args.plaza_id]
     elif args.client_id is not None and args.asset_id is not None:
-        label = f"asset_{args.client_id}_{args.asset_id}"
-        pos = load_positions(con, "clientId = ? AND assetId = ?", [args.client_id, args.asset_id])
+        ids = args.asset_id
+        label = f"asset_{args.client_id}_{ids[0]}" if len(ids) == 1 else f"cliente_{args.client_id}_{len(ids)}_assets"
+        pos = load_positions(con, f"clientId = ? AND assetId IN ({','.join('?' * len(ids))})", [args.client_id, *ids])
         plaza_ids = None
     else:
         parser.error("usa --plaza-id o --client-id junto con --asset-id")
@@ -652,6 +713,7 @@ def main() -> None:
     ev = merge_overlapping(pd.DataFrame(events))
     ev = assign_direction(ev, plazas, localities)
     ev["estancia_larga"] = ev["detencion_s"] > LONG_STAY_S
+    ev = flag_slow(ev)
     loc = plazas.set_index("plaza_id")
     dest = [compatible_destinations(loc.at[r.plaza_id, "lat"], loc.at[r.plaza_id, "lon"], r.bearing_salida, r.exit_road,
                                     localities) for r in ev.itertuples()]
@@ -686,6 +748,8 @@ def main() -> None:
     write_map(ev, plazas, elements, out / "mapa_cruces.html", label)
     ev.drop(columns=[c for c in ev.columns if c.startswith("_")]).to_csv(
         out / "cruces.csv", index=False)
+    if ev["assetId"].nunique() > 1:
+        compare_assets(ev).to_csv(out / "comparacion_assets.csv", index=False)
     summary = summarize(ev, plazas)
     summary.to_csv(out / "resumen_plaza_sentido.csv", index=False)
     print(f"  {len(ev)} cruces en {ev['plaza_id'].nunique()} plazas -> {out}")
