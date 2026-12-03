@@ -2,13 +2,16 @@
 Rutas inicio/fin, viajes base→base y escalas (app.route_trips) para la API.
 
 El cálculo tarda ~30 s por asset, así que corre en un hilo y deja sus resultados en
-data/viajes/<etiqueta>/. También se listan las corridas versionadas en docs/*/ (las
+data/viajes/<etiqueta>/. La validación con eventos de entrega (app.delivery_validation)
+de una corrida se guarda en data/entregas/<data|docs>_<carpeta>/, para no tocar los
+archivos versionados de docs/. También se listan las corridas versionadas en docs/*/ (las
 del script backend/scripts/detect_route_turnarounds.py). Una corrida se identifica
 como "data/<carpeta>" o "docs/<carpeta>". La pestaña de casetas toma sus viajes de
 estas mismas carpetas (app.toll_crossings.find_trips).
 """
 from __future__ import annotations
 
+import json
 import logging
 import re
 import threading
@@ -20,11 +23,14 @@ import numpy as np
 import pandas as pd
 
 from app.analytics_store import get_default_duckdb_path
+from app.delivery_validation import run_validation, write_outputs as write_validation
 from app.route_trips import ROOT, run_trips, select_pairs, write_outputs
 
 _log = logging.getLogger(__name__)
 
 OUT_DIR = ROOT / "data" / "viajes"
+DELIVERIES_DIR = ROOT / "data" / "entregas"
+MAX_EVENT_ROWS = 2000        # eventos clasificados devueltos al navegador
 ROOTS = {"data": OUT_DIR, "docs": ROOT / "docs"}
 _LABEL_RE = re.compile(r"^(data|docs)/([a-z0-9_]+)$")
 _MAP_FILE_RE = re.compile(r"^(mapa_rutas\.html|mapa_datos/a_\d+\.js)$")
@@ -139,6 +145,72 @@ def get_map_file(label: str, path: str) -> tuple[str, str]:
     return file.read_text(encoding="utf-8"), media
 
 
+# ── Validación con eventos de entrega ─────────────────────────────────────────
+
+def _deliveries_dir(label: str) -> Path:
+    _folder(label)
+    return DELIVERIES_DIR / label.replace("/", "_")
+
+
+def get_deliveries(label: str) -> dict:
+    """Validación calculada en la app o, si no hay, la que venga en la carpeta de la corrida
+    (p. ej. docs/validacion_entregas, con su texto revisado a mano)."""
+    for folder, source in ((_deliveries_dir(label), "app"), (_folder(label), "corrida")):
+        if (folder / "eventos_entrega_clasificados.csv").exists():
+            break
+    else:
+        return {"available": False}
+
+    def opt(name: str) -> pd.DataFrame | None:
+        path = folder / name
+        return pd.read_csv(path) if path.exists() and path.stat().st_size > 1 else None
+
+    ev = pd.read_csv(folder / "eventos_entrega_clasificados.csv")
+    summary_path = folder / "entregas_resumen.json"
+    md_path = folder / "validacion_entregas.md"
+    estados = ev.groupby(["evento", "estado"]).size().rename("n").reset_index()
+    own_md = _folder(label) / "validacion_entregas.md"
+    return {
+        "available": True,
+        "fuente": source,
+        "actualizado": time.strftime("%Y-%m-%d %H:%M", time.localtime(
+            (folder / "eventos_entrega_clasificados.csv").stat().st_mtime)),
+        "summary": json.loads(summary_path.read_text(encoding="utf-8")) if summary_path.exists() else None,
+        "texto": md_path.read_text(encoding="utf-8") if md_path.exists() else None,
+        # el informe de la corrida puede traer conclusiones escritas a mano
+        "texto_corrida": own_md.read_text(encoding="utf-8") if source == "app" and own_md.exists() else None,
+        "por_evento": _records(opt("entregas_por_evento.csv")),
+        "por_asset": _records(opt("entregas_por_asset.csv")),
+        "por_tipo_escala": _records(opt("entregas_por_tipo_escala.csv")),
+        "estados": _records(estados),
+        "n_eventos": len(ev),
+        "eventos": _records(ev.head(MAX_EVENT_ROWS)),
+    }
+
+
+def start_deliveries_job(label: str) -> dict:
+    out = _deliveries_dir(label)
+    key = f"entregas:{label}"
+    with _jobs_lock:
+        if _jobs.get(key, {}).get("status") == "running":
+            return dict(_jobs[key])
+        _jobs[key] = {"label": key, "status": "running", "done": False, "message": "Iniciando…",
+                      "started_at": time.time(), "updated_at": time.time()}
+    threading.Thread(target=_run_deliveries_job, args=(key, label, out), daemon=True).start()
+    return get_status(key)
+
+
+def _run_deliveries_job(key: str, label: str, out: Path) -> None:
+    try:
+        with duckdb.connect(str(get_default_duckdb_path()), read_only=True) as con:
+            result = run_validation(con, _folder(label), log=lambda msg: _set(key, message=msg.strip()))
+        write_validation(result, out)
+        _set(key, status="done", done=True, message=f"{result['summary']['n_eventos']:,} eventos clasificados")
+    except Exception as exc:  # noqa: BLE001 — el error se muestra en la app
+        _log.exception("Error validando entregas %s", label)
+        _set(key, status="error", done=True, message=str(exc))
+
+
 # ── Cálculo en segundo plano ──────────────────────────────────────────────────
 
 def get_status(label: str) -> dict:
@@ -154,8 +226,9 @@ def _set(label: str, **fields) -> None:
 def start_job(client_id: int, asset_ids: list[int] | None, workers: int, use_poi: bool) -> dict:
     label = result_label(client_id, asset_ids)
     with _jobs_lock:
-        if any(j.get("status") == "running" for j in _jobs.values()):
-            running = next(j for j in _jobs.values() if j.get("status") == "running")
+        running = [j for k, j in _jobs.items() if j.get("status") == "running" and not k.startswith("entregas:")]
+        if running:
+            running = running[0]
             if running["label"] != label:
                 raise RuntimeError(f"Ya hay un cálculo de viajes en curso ({running['label']})")
             return dict(running)

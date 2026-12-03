@@ -42,6 +42,7 @@ from app.pos_reader import get_pos_directory, list_pos_csv_files
 from app.route_detection import detect_routes_by_asset_client
 from app.route_cache import get_cached_routes, store_cached_routes, clear_route_cache, coverage_cache_info
 from app.trips_service import (
+    get_deliveries as trips_deliveries, start_deliveries_job as trips_deliveries_job,
     get_map_file as trips_map_file, get_result as trips_result, get_status as trips_status,
     list_results as trips_results, start_job as trips_start_job,
 )
@@ -1273,6 +1274,30 @@ def trips_endpoint(label: str) -> dict:
     """Viajes, escalas, bases y resumen por asset de una corrida (label = data/<carpeta> o docs/<carpeta>)."""
     try:
         return trips_result(label)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@app.post("/trips/deliveries/compute")
+def trips_deliveries_compute(label: str) -> dict:
+    """Valida una corrida de viajes con los eventos de entrega del GPS (DELIVERY_STARTED,
+    ORDER_DELIVERED…): ¿caen con el camión detenido y dentro de las escalas, o al azar?
+    El estado se consulta en /trips/status con label=entregas:<corrida>."""
+    try:
+        return trips_deliveries_job(label)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@app.get("/trips/deliveries")
+def trips_deliveries_endpoint(label: str) -> dict:
+    """Resultado de la validación con eventos de entrega de una corrida ({available: false} si no hay)."""
+    try:
+        return trips_deliveries(label)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except FileNotFoundError as exc:

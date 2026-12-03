@@ -18,6 +18,25 @@ function Stat({ label, value, hint }) {
   )
 }
 
+// Tabla con las columnas que traiga el backend (los cuadros de la validación de entregas
+// tienen una columna por estado del camión).
+function AutoTable({ rows }) {
+  if (!rows?.length) return <p style={{ fontSize: 13 }}>Sin datos.</p>
+  const cols = Object.keys(rows[0])
+  return (
+    <div className="table-wrap" style={{ marginBottom: 12 }}>
+      <table style={{ fontSize: 12, minWidth: 0 }}>
+        <thead><tr>{cols.map((c) => <th key={c}>{c}</th>)}</tr></thead>
+        <tbody>
+          {rows.map((r, i) => (
+            <tr key={i}>{cols.map((c) => <td key={c}>{r[c] == null ? '—' : String(r[c])}</td>)}</tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  )
+}
+
 function GmapsLink({ url }) {
   return url ? <a href={url} target="_blank" rel="noreferrer">mapa ↗</a> : '—'
 }
@@ -35,6 +54,8 @@ export default function TripsPanel({ apiBase }) {
   const [error, setError] = useState('')
   const [view, setView] = useState('viajes')
   const [assetFilter, setAssetFilter] = useState('')
+  const [deliveries, setDeliveries] = useState(null)
+  const [deliveriesJob, setDeliveriesJob] = useState(null)
 
   const loadResults = async () => {
     try {
@@ -59,7 +80,43 @@ export default function TripsPanel({ apiBase }) {
     finally { setLoading(false) }
   }
 
+  const loadDeliveries = async (lbl) => {
+    setDeliveries(null)
+    try {
+      const res = await fetch(`${apiBase}/trips/deliveries?label=${encodeURIComponent(lbl)}`)
+      if (res.ok) setDeliveries(await res.json())
+    } catch (_) {}
+  }
+
   useEffect(() => { loadResults() }, [])
+
+  useEffect(() => {
+    setDeliveriesJob(null)
+    if (label) loadDeliveries(label)
+  }, [label])
+
+  useEffect(() => {
+    if (deliveriesJob?.status !== 'running') return undefined
+    const id = setInterval(async () => {
+      try {
+        const res = await fetch(`${apiBase}/trips/status?label=${encodeURIComponent(deliveriesJob.label)}`)
+        const st = await res.json()
+        setDeliveriesJob(st)
+        if (st.done && st.status === 'done') loadDeliveries(label)
+      } catch (_) {}
+    }, POLL_MS)
+    return () => clearInterval(id)
+  }, [deliveriesJob?.status, deliveriesJob?.label])
+
+  const startDeliveries = async () => {
+    setError('')
+    try {
+      const res = await fetch(`${apiBase}/trips/deliveries/compute?label=${encodeURIComponent(label)}`, { method: 'POST' })
+      const d = await res.json()
+      if (!res.ok) throw new Error(d.detail || 'No se pudo iniciar la validación')
+      setDeliveriesJob(d)
+    } catch (e) { setError(e.message) }
+  }
 
   useEffect(() => {
     if (job?.status !== 'running') return undefined
@@ -177,12 +234,13 @@ export default function TripsPanel({ apiBase }) {
 
           <div className="toolbar" style={{ borderBottom: '2px solid #e5e7eb', paddingBottom: 6 }}>
             {[['viajes', `Viajes (${trips.length})`], ['escalas', `Escalas (${escalas.length})`],
-              ['bases', `Bases (${bases.length})`], ['assets', `Por asset (${data.por_asset.length})`]].map(([key, text]) => (
+              ['bases', `Bases (${bases.length})`], ['assets', `Por asset (${data.por_asset.length})`],
+              ['entregas', 'Validación con entregas']].map(([key, text]) => (
               <button key={key} className={`menu-tab ${view === key ? 'active' : ''}`} onClick={() => setView(key)}>
                 {text}
               </button>
             ))}
-            {assetsInResult.length > 1 && view !== 'assets' && (
+            {assetsInResult.length > 1 && !['assets', 'entregas'].includes(view) && (
               <label className="inline-label">
                 Asset
                 <select value={assetFilter} onChange={(e) => setAssetFilter(e.target.value)}>
@@ -268,6 +326,89 @@ export default function TripsPanel({ apiBase }) {
                 </tbody>
               </table>
             </div>
+          )}
+
+          {view === 'entregas' && (
+            <>
+              <p style={{ fontSize: 12, color: '#6b7280' }}>
+                ¿Los eventos de entrega del GPS (DELIVERY_STARTED, ORDER_DELIVERED…) ocurren con el camión detenido y dentro
+                de las escalas, o caen al azar? Si coinciden con las paradas, sirven como verdad de terreno para validar las
+                escalas; si no, no. Se compara contra 3,000 momentos al azar por asset.
+              </p>
+              <div className="toolbar">
+                <button onClick={startDeliveries} disabled={deliveriesJob?.status === 'running'}>
+                  {deliveriesJob?.status === 'running' ? 'Validando…'
+                    : deliveries?.available && deliveries.fuente === 'app' ? '↺ Recalcular validación' : 'Validar con eventos de entrega'}
+                </button>
+                {deliveriesJob && (
+                  <span style={{ fontSize: 13, color: deliveriesJob.status === 'error' ? '#dc2626' : '#6b7280' }}>
+                    {deliveriesJob.message}{deliveriesJob.status === 'running' && ' — unos 10 s por asset'}
+                  </span>
+                )}
+                {deliveries?.available && (
+                  <span style={{ fontSize: 12, color: '#9ca3af' }}>
+                    {deliveries.fuente === 'app' ? 'Calculada en la app' : 'Validación incluida en la corrida'} · {deliveries.actualizado}
+                  </span>
+                )}
+              </div>
+              {deliveries && !deliveries.available && (
+                <p style={{ fontSize: 13 }}>Esta corrida todavía no tiene validación con eventos de entrega.</p>
+              )}
+              {deliveries?.available && (
+                <>
+                  {deliveries.summary && (
+                    <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', margin: '8px 0 12px' }}>
+                      <Stat label="Eventos de entrega" value={deliveries.summary.n_eventos.toLocaleString('es-MX')}
+                        hint={`${deliveries.summary.n_entregas.toLocaleString('es-MX')} DELIVERY_STARTED + ORDER_DELIVERED`} />
+                      <Stat label="Con el camión detenido" value={deliveries.summary.pct_detenido_eventos != null ? `${deliveries.summary.pct_detenido_eventos}%` : '—'}
+                        hint={`al azar: ${deliveries.summary.pct_detenido_azar ?? '—'}%`} />
+                      <Stat label="En ruta en movimiento" value={deliveries.summary.pct_en_movimiento_eventos != null ? `${deliveries.summary.pct_en_movimiento_eventos}%` : '—'}
+                        hint={`tiempo en ruta: ${deliveries.summary.pct_tiempo_en_ruta}%`} />
+                    </div>
+                  )}
+                  {deliveries.summary?.pct_detenido_eventos != null && deliveries.summary?.pct_detenido_azar != null && (
+                    <p style={{ fontSize: 13 }}>
+                      {deliveries.summary.pct_detenido_eventos > deliveries.summary.pct_detenido_azar + 10
+                        ? 'Los eventos caen con el camión detenido bastante más que el azar: parecen seguir las paradas.'
+                        : 'Los eventos no caen con el camión detenido más que el azar: no parecen seguir las paradas y no sirven como verdad de terreno.'}
+                    </p>
+                  )}
+                  {deliveries.n_eventos === 0 ? (
+                    <p style={{ fontSize: 13 }}>Estos assets no tienen eventos de entrega en el periodo de sus rutas.</p>
+                  ) : deliveries.por_evento.length > 0 ? (
+                    <>
+                      <h4>% de cada tipo de evento por estado del camión</h4>
+                      <AutoTable rows={deliveries.por_evento} />
+                      <h4>Por asset (DELIVERY_STARTED + ORDER_DELIVERED)</h4>
+                      <AutoTable rows={deliveries.por_asset} />
+                      <h4>Escalas dentro de viajes con al menos una entrega</h4>
+                      <AutoTable rows={deliveries.por_tipo_escala} />
+                    </>
+                  ) : (
+                    <>
+                      <h4>Eventos por tipo y estado del camión</h4>
+                      <AutoTable rows={deliveries.estados} />
+                    </>
+                  )}
+                  {deliveries.texto_corrida && (
+                    <details style={{ marginTop: 8 }}>
+                      <summary style={{ cursor: 'pointer', fontSize: 13 }}>Informe versionado de la corrida (puede incluir conclusiones revisadas a mano)</summary>
+                      <pre style={{ whiteSpace: 'pre-wrap', fontSize: 12, background: '#f9fafb', padding: 12, borderRadius: 8 }}>
+                        {deliveries.texto_corrida}
+                      </pre>
+                    </details>
+                  )}
+                  {deliveries.texto && (
+                    <details style={{ marginTop: 8 }}>
+                      <summary style={{ cursor: 'pointer', fontSize: 13 }}>Informe completo (validacion_entregas.md)</summary>
+                      <pre style={{ whiteSpace: 'pre-wrap', fontSize: 12, background: '#f9fafb', padding: 12, borderRadius: 8 }}>
+                        {deliveries.texto}
+                      </pre>
+                    </details>
+                  )}
+                </>
+              )}
+            </>
           )}
 
           {view === 'assets' && (
