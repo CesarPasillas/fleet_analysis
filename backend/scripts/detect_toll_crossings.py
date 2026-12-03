@@ -50,6 +50,10 @@ segmentos entre posiciones consecutivas, interpolando en el tiempo:
    el documento pide la tarifa vigente en la fecha del cruce. No hay
    transacciones de peaje, así que el importe confirmado queda vacío.
 
+Con --tipo aduanas se usa el catálogo de aduanas y puestos fronterizos (caso 3)
+en lugar del de casetas; no hay tarifa y la carpeta de salida lleva el prefijo
+aduanas_.
+
 Modos:
   --client-id C --asset-id A   todas las casetas por las que pasó una pareja
                                (A puede ser una lista separada por comas)
@@ -134,9 +138,9 @@ def _compass(bearing: float) -> str:
     return COMPASS[int(((bearing % 360) + 22.5) // 45) % 8]
 
 
-def load_catalog() -> tuple[pd.DataFrame, pd.DataFrame]:
-    plazas = pd.read_csv(OUT_DIR / "catalogo_casetas.csv")
-    elements = pd.read_csv(OUT_DIR / "elementos_casetas.csv")
+def load_catalog(tipo: str = "casetas") -> tuple[pd.DataFrame, pd.DataFrame]:
+    plazas = pd.read_csv(OUT_DIR / f"catalogo_{tipo}.csv")
+    elements = pd.read_csv(OUT_DIR / f"elementos_{tipo}.csv")
     return plazas, elements
 
 
@@ -707,6 +711,8 @@ def main() -> None:
     parser.add_argument("--asset-id", type=lambda v: [int(x) for x in v.split(",")],
                         help="uno o varios assets separados por comas")
     parser.add_argument("--plaza-id", type=int)
+    parser.add_argument("--tipo", choices=["casetas", "aduanas"], default="casetas",
+                        help="catálogo de build_toll_catalog.py: casetas de peaje o aduanas (caso 3)")
     parser.add_argument("--max-assets", type=int, default=None,
                         help="modo --plaza-id: limitar a los N assets con más posiciones junto a la plaza")
     parser.add_argument("--viajes", type=Path, default=None,
@@ -717,7 +723,7 @@ def main() -> None:
         default = ROOT / "docs" / f"rutas_{args.client_id}_{args.asset_id[0]}" / "viajes.csv"
         args.viajes = default if len(args.asset_id) == 1 and default.exists() else None
 
-    plazas, elements = load_catalog()
+    plazas, elements = load_catalog(args.tipo)
     con = duckdb.connect(str(get_default_duckdb_path()), read_only=True)
     road_tree = build_road_tree(con)
 
@@ -786,7 +792,13 @@ def main() -> None:
         if alt:
             ev.at[i, "name"] = alt[0]
 
-    ev = attach_costs(ev)
+    if args.tipo == "casetas":
+        ev = attach_costs(ev)
+    else:
+        ev = ev.assign(categoria_vehicular=None, tarifa_tramo=None, tarifa_fuente=None, tarifa_vigente_desde=None,
+                       tarifa_confianza=None, importe_estimado=np.nan, estado_importe="no aplica",
+                       importe_confirmado=np.nan)
+        label = f"aduanas_{label}"
     out = OUT_DIR / label
     out.mkdir(parents=True, exist_ok=True)
     if args.viajes is not None:

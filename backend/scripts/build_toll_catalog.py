@@ -14,6 +14,11 @@ Salida (data/casetas/):
   casetas_osm.json          respuesta cruda de Overpass (caché; --refresh la vuelve a bajar)
   catalogo_casetas.csv      una fila por plaza
   elementos_casetas.csv     una fila por elemento OSM con la plaza asignada
+
+Con --tipo aduanas se hace lo mismo con aduanas y puestos fronterizos
+(barrier=border_control, amenity/government=customs) para el caso 3:
+aduanas_osm.json, catalogo_aduanas.csv y elementos_aduanas.csv, con plaza_id
+desde 10000.
 """
 from __future__ import annotations
 
@@ -45,10 +50,22 @@ OVERPASS_URLS = (
     "https://overpass.kumi.systems/api/interpreter",
 )
 OVERPASS_HEADERS = {"User-Agent": "fleet-analysis-phd/1.0 (research)"}
+# --tipo: casetas de peaje (caso 6) o aduanas y puestos fronterizos (caso 3)
+CATALOGS = {
+    "casetas": {
+        "query": '(node["barrier"="toll_booth"](area.mx); way["barrier"="toll_booth"](area.mx););',
+        "id_offset": 0,
+    },
+    "aduanas": {
+        "query": ('(nwr["barrier"="border_control"](area.mx); nwr["amenity"="customs"](area.mx);'
+                  ' nwr["government"="customs"](area.mx););'),
+        "id_offset": 10000,   # para que sus plaza_id nunca coincidan con los de casetas
+    },
+}
 OVERPASS_QUERY = """
 [out:json][timeout:170];
 area["ISO3166-1"="MX"][admin_level=2]->.mx;
-(node["barrier"="toll_booth"](area.mx); way["barrier"="toll_booth"](area.mx););
+{body}
 out center tags;
 """
 
@@ -65,13 +82,14 @@ def _to_xy(lat: np.ndarray, lon: np.ndarray, lat0: float = 23.0) -> np.ndarray:
     return np.column_stack([lon * k * np.cos(np.radians(lat0)), lat * k])
 
 
-def fetch_overpass(cache: Path, refresh: bool) -> list[dict]:
+def fetch_overpass(cache: Path, refresh: bool, tipo: str = "casetas") -> list[dict]:
     if cache.exists() and not refresh:
         return json.loads(cache.read_text())["elements"]
     last_err = None
     for url in OVERPASS_URLS:
         try:
-            resp = requests.post(url, data={"data": OVERPASS_QUERY}, headers=OVERPASS_HEADERS, timeout=200)
+            query = OVERPASS_QUERY.format(body=CATALOGS[tipo]["query"])
+            resp = requests.post(url, data={"data": query}, headers=OVERPASS_HEADERS, timeout=200)
             resp.raise_for_status()
             payload = resp.json()
             cache.write_text(json.dumps(payload))
@@ -112,9 +130,9 @@ def _clean_name(name: str) -> str:
     return name.strip(' "-') or name
 
 
-def build_plazas(el: pd.DataFrame) -> pd.DataFrame:
+def build_plazas(el: pd.DataFrame, id_offset: int = 0) -> pd.DataFrame:
     xy = _to_xy(el["lat"].to_numpy(), el["lon"].to_numpy())
-    el["plaza_id"] = DBSCAN(eps=PLAZA_EPS_M, min_samples=1).fit_predict(xy)
+    el["plaza_id"] = DBSCAN(eps=PLAZA_EPS_M, min_samples=1).fit_predict(xy) + id_offset
 
     plazas = []
     for pid, grp in el.groupby("plaza_id"):
@@ -220,15 +238,16 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--refresh", action="store_true", help="volver a descargar de Overpass")
     parser.add_argument("--no-exposure", action="store_true", help="no contar posiciones de la flota (rápido)")
+    parser.add_argument("--tipo", choices=sorted(CATALOGS), default="casetas")
     args = parser.parse_args()
 
     OUT_DIR.mkdir(parents=True, exist_ok=True)
-    print("1. Descargando casetas de OSM…")
-    el = elements_frame(fetch_overpass(OUT_DIR / "casetas_osm.json", args.refresh))
+    print(f"1. Descargando {args.tipo} de OSM…")
+    el = elements_frame(fetch_overpass(OUT_DIR / f"{args.tipo}_osm.json", args.refresh, args.tipo))
     print(f"   {len(el)} elementos")
 
     print("2. Agrupando en plazas…")
-    plazas = build_plazas(el)
+    plazas = build_plazas(el, CATALOGS[args.tipo]["id_offset"])
     print(f"   {len(plazas)} plazas ({(plazas['name'].isna()).sum()} sin nombre)")
 
     con = duckdb.connect(str(get_default_duckdb_path()), read_only=True)
@@ -239,9 +258,9 @@ def main() -> None:
         plazas = fleet_exposure(plazas, con)
         plazas = plazas.sort_values(["n_assets", "n_positions"], ascending=False)
 
-    plazas.to_csv(OUT_DIR / "catalogo_casetas.csv", index=False)
-    el.to_csv(OUT_DIR / "elementos_casetas.csv", index=False)
-    print(f"Listo: {OUT_DIR / 'catalogo_casetas.csv'}")
+    plazas.to_csv(OUT_DIR / f"catalogo_{args.tipo}.csv", index=False)
+    el.to_csv(OUT_DIR / f"elementos_{args.tipo}.csv", index=False)
+    print(f"Listo: {OUT_DIR / f'catalogo_{args.tipo}.csv'}")
 
 
 if __name__ == "__main__":

@@ -13,7 +13,9 @@ en la geocerca de 2 km repartido en detenido, lento, circulación y no clasifica
    evaluado se excluye de su propia referencia.
 3. Umbrales: P95 (demora elevada) con al menos MIN_REF_P95 cruces de referencia y
    P99 (extrema) con al menos MIN_REF_P99; con menos historial se usan
-   p75 + 1.5·IQR y p75 + 3·IQR. Se informa la diferencia contra la mediana.
+   p75 + 1.5·IQR y p75 + 3·IQR (el umbral extremo nunca queda por debajo del
+   elevado). Una demora además debe superar la mediana por MIN_EXCESS_S. Se
+   informa la diferencia contra la mediana.
 4. Motivo: el exceso sobre la mediana se compara componente por componente
    (detenido, lento, no clasificable) contra la mediana de cada componente. Si
    el motivo es la detención, se indica si ocurrió junto a la plaza (fila o
@@ -43,6 +45,8 @@ MIN_REF = 8
 MIN_REF_FRANJA = 20
 MIN_REF_P95 = 20
 MIN_REF_P99 = 100
+MIN_EXCESS_S = 120           # una demora debe superar la mediana por al menos esto (evita alertas triviales
+                             # cuando la referencia es muy estable y el IQR es de segundos)
 RECUR_MIN_ALERTS = 3
 RECUR_MIN_SHARE = 0.2
 COMPONENTS = ("t_detenido_s", "t_lento_s", "t_no_clasificable_s")
@@ -79,11 +83,12 @@ def evaluate(ev: pd.DataFrame) -> pd.DataFrame:
         p25, p50, p75, p95, p99 = np.percentile(x, [25, 50, 75, 95, 99])
         iqr = p75 - p25
         high = p95 if len(ref) >= MIN_REF_P95 else p75 + 1.5 * iqr
-        extreme = p99 if len(ref) >= MIN_REF_P99 else p75 + 3 * iqr
+        extreme = max(p99 if len(ref) >= MIN_REF_P99 else p75 + 3 * iqr, high)
         method = ("P95/P99" if len(ref) >= MIN_REF_P99 else
                   "P95 / p75+3·IQR" if len(ref) >= MIN_REF_P95 else "p75+1.5·IQR / p75+3·IQR")
         total = float(row.entorno_s)
         sev = ("estancia" if row.estancia_larga else
+               "normal" if total - p50 < MIN_EXCESS_S else
                "extrema" if total > extreme else "elevada" if total > high else "normal")
         med_comp = {c: float(ref[c].median()) for c in COMPONENTS}
         motive = None
