@@ -49,6 +49,10 @@ segmentos entre posiciones consecutivas, interpolando en el tiempo:
    disponible entró en vigor después del cruce, el importe se marca así porque
    el documento pide la tarifa vigente en la fecha del cruce. No hay
    transacciones de peaje, así que el importe confirmado queda vacío.
+   Varias plazas pueden quedar ligadas al mismo tramo (la relación automática
+   asigna el tramo por geometría): si un vehículo cruza dos plazas seguidas del
+   mismo tramo en el mismo sentido en menos de SAME_TRAMO_S, el tramo se cobra
+   solo en la primera.
 
 Con --tipo aduanas se usa el catálogo de aduanas y puestos fronterizos (caso 3)
 en lugar del de casetas; no hay tarifa y la carpeta de salida lleva el prefijo
@@ -119,6 +123,7 @@ CONE_MAX_ANGLE = 25.0        # sin ciudad en el nombre de la carretera: ciudades
 CONE_MIN_KM, CONE_MAX_KM = 15.0, 300.0
 MAP_MAX_EVENTS = 3000        # cruces incluidos en el mapa HTML
 VEHICLE_CLASS = "C5"         # supuesto: tractocamión de 5 ejes (no hay categoría por asset en los datos)
+SAME_TRAMO_S = 60 * 60       # plazas seguidas del mismo tramo en menos de esto = un solo cobro
 PLAZA_TARIFFS = SCRIPTS_DIR / "casetas_plaza_tarifa.csv"
 MAP_TEMPLATE = SCRIPTS_DIR / "mapa_casetas_template.html"
 COMPASS = ["N", "NE", "E", "SE", "S", "SO", "O", "NO"]
@@ -174,7 +179,7 @@ def load_catalog(tipo: str = "casetas") -> tuple[pd.DataFrame, pd.DataFrame]:
 
 def clean_track(df: pd.DataFrame) -> pd.DataFrame:
     df = df[(df["latitude"].abs() > 1) & (df["longitude"].abs() > 1)]
-    df = df.sort_values("gpsTimestamp").drop_duplicates("gpsTimestamp")
+    df = df.sort_values("gpsTimestamp", kind="stable").drop_duplicates("gpsTimestamp")
     # descarta posiciones que implican un salto imposible respecto a la anterior válida
     keep = np.ones(len(df), dtype=bool)
     lat, lon, t = df["latitude"].to_numpy(), df["longitude"].to_numpy(), df["gpsTimestamp"].to_numpy() / 1000.0
@@ -631,7 +636,7 @@ def attach_costs(ev: pd.DataFrame) -> pd.DataFrame:
     tariffs = tariffs.rename(columns={"tramo": "tarifa_tramo", "fuente": "tarifa_fuente",
                                       "vigente_desde": "tarifa_vigente_desde", "confianza": "tarifa_confianza",
                                       VEHICLE_CLASS: "importe_estimado"})
-    ev = ev.merge(tariffs[["plaza_id", "tarifa_tramo", "tarifa_fuente", "tarifa_vigente_desde",
+    ev = ev.merge(tariffs[["plaza_id", "via_id", "tarifa_tramo", "tarifa_fuente", "tarifa_vigente_desde",
                            "tarifa_confianza", "importe_estimado"]], on="plaza_id", how="left")
     ev["categoria_vehicular"] = VEHICLE_CLASS
     later = pd.to_datetime(ev["tarifa_vigente_desde"]) > pd.to_datetime(ev["t_cross"].str[:10])
@@ -639,6 +644,22 @@ def attach_costs(ev: pd.DataFrame) -> pd.DataFrame:
         [ev["importe_estimado"].isna(), later],
         ["indeterminado", "estimado con tarifa posterior al cruce"], "estimado")
     ev["importe_confirmado"] = np.nan
+    return _charge_tramo_once(ev).drop(columns="via_id")
+
+
+def _charge_tramo_once(ev: pd.DataFrame) -> pd.DataFrame:
+    """Dos plazas seguidas del mismo tramo, en el mismo sentido y en menos de
+    SAME_TRAMO_S son un solo cobro: la segunda queda en 0 y se indica dónde se cobró."""
+    ev = ev.sort_values(["clientId", "assetId", "t_cross"]).copy()
+    t = pd.to_datetime(ev["t_cross"])
+    prev = ev.groupby(["clientId", "assetId"]).shift(1)
+    prev_t = t.groupby([ev["clientId"], ev["assetId"]]).shift(1)
+    repeat = (ev["importe_estimado"].notna() & (ev["via_id"] == prev["via_id"])
+              & (ev["tarifa_tramo"] == prev["tarifa_tramo"])
+              & ((t - prev_t).dt.total_seconds() < SAME_TRAMO_S)
+              & (_angle_diff(ev["bearing"], prev["bearing"].astype(float)) < 90))
+    ev.loc[repeat, "estado_importe"] = [f"tramo ya cobrado en plaza {int(p)}" for p in prev.loc[repeat, "plaza_id"]]
+    ev.loc[repeat, "importe_estimado"] = 0.0
     return ev
 
 
@@ -689,7 +710,9 @@ def trip_summary(ev: pd.DataFrame, trips: pd.DataFrame) -> pd.DataFrame:
 def load_positions(con, where: str, params: list) -> pd.DataFrame:
     return con.execute(
         f"""SELECT assetId, clientId, latitude, longitude, gpsTimestamp, serverTimestamp
-            FROM pos_raw WHERE {where}""",
+            FROM pos_raw WHERE {where}
+            -- orden fijo: con gpsTimestamp repetido, clean_track conserva siempre la misma posición
+            ORDER BY clientId, assetId, gpsTimestamp, serverTimestamp, latitude, longitude""",
         params,
     ).df()
 
