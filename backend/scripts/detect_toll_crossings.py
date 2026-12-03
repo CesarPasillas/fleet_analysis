@@ -1,0 +1,521 @@
+#!/usr/bin/env python3
+"""
+Caso 6, etapas 3-6: detección de cruces por casetas de peaje, tiempos y sentido.
+
+Usa el catálogo de build_toll_catalog.py (data/casetas/catalogo_casetas.csv).
+
+El GPS de la flota registra una posición cada 1-2 min, no cada 4 s; un camión
+atraviesa la geocerca de 2 km con 1-3 posiciones. Por eso todo se calcula sobre
+segmentos entre posiciones consecutivas, interpolando en el tiempo:
+
+1. Limpieza: coordenadas nulas/0, marcas de tiempo repetidas y saltos imposibles.
+2. Visita: tramo de segmentos consecutivos que tocan la geocerca de 2 km de una
+   plaza. La entrada y la salida se interpolan donde el segmento corta el círculo.
+3. Cruce: la trayectoria pasa a menos de CROSS_MAX_M de algún elemento OSM de la
+   plaza (carriles/casetas). Si no, el vehículo solo circuló cerca por otra vía y
+   la visita se descarta. La hora de cruce se interpola en el punto más cercano.
+4. Tiempos (definiciones del documento): entorno = salida - entrada;
+   aproximación y espera = cruce - entrada; salida = salida geocerca - cruce;
+   detención observada = suma de segmentos dentro de la visita con velocidad
+   menor a STOP_SPEED_KMH.
+5. Sentido: rumbo de la trayectoria en el cruce; por plaza, los rumbos se separan
+   en dos sentidos opuestos según el eje principal de la plaza.
+6. Carretera de salida: carretera de carreteras_raw más frecuente en los
+   EXIT_LOOKAHEAD_M posteriores a la salida de la geocerca.
+7. Destinos posibles: localidades OSM nombradas en la carretera de salida que
+   quedan en la dirección del tramo de salida; si no hay, las ciudades más
+   pobladas dentro de un cono alrededor de ese rumbo (solo alternativas).
+   Cada sentido de la plaza se nombra con su destino más frecuente.
+
+Modos:
+  --client-id C --asset-id A   todas las casetas por las que pasó una pareja
+  --plaza-id P [--max-assets N] todos los vehículos que pasaron por una plaza
+
+Salida (data/casetas/<etiqueta>/): cruces.csv (uno por evento),
+resumen_plaza_sentido.csv (mediana y rango intercuartil por plaza y sentido) y
+mapa_cruces.html (trayectoria, geocerca, entrada/cruce/salida de cada evento).
+Requiere data/casetas/localidades_osm.json (place=city|town de OSM).
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sys
+import unicodedata
+from collections import Counter
+from pathlib import Path
+
+import duckdb
+import numpy as np
+import pandas as pd
+from scipy.spatial import cKDTree
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "backend"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from app.analytics_store import get_default_duckdb_path  # noqa: E402
+from build_toll_catalog import EARTH_RADIUS_M, GEOFENCE_M, OUT_DIR, build_road_tree  # noqa: E402
+
+LOCAL_TZ = "America/Mexico_City"
+
+MAX_SPEED_KMH = 180.0        # saltos más rápidos que esto se descartan como ruido GPS
+MAX_SEGMENT_S = 20 * 60      # segmentos más largos son huecos de datos y no se usan
+GAP_FLAG_S = 5 * 60          # visita con un segmento más largo que esto = tiempos poco precisos
+CROSS_MAX_M = 250.0          # distancia máxima trayectoria-caseta para confirmar el cruce
+STOP_SPEED_KMH = 5.0         # segmento más lento que esto cuenta como detención
+EXIT_LOOKAHEAD_M = 8000.0    # tramo posterior a la salida para identificar la carretera
+ROAD_MATCH_M = 300.0
+LONG_STAY_S = 60 * 60        # detención mayor dentro de la geocerca = estancia, no tiempo de cruce
+PLAZA_BBOX_DEG = 0.1         # modo --plaza-id: posiciones cargadas alrededor de la plaza (~11 km)
+DEST_MAX_ANGLE = 60.0        # ciudad de la carretera de salida compatible con el rumbo (grados)
+DEST_MIN_KM = 15.0           # la localidad donde está la caseta no cuenta como destino
+CONE_MAX_ANGLE = 25.0        # sin ciudad en el nombre de la carretera: ciudades dentro de este cono
+CONE_MIN_KM, CONE_MAX_KM = 15.0, 300.0
+MAP_MAX_EVENTS = 3000        # cruces incluidos en el mapa HTML
+COMPASS = ["N", "NE", "E", "SE", "S", "SO", "O", "NO"]
+# nombres de carreteras que no coinciden con el nombre de la localidad en OSM
+CITY_ALIASES = {"MEXICO": "CIUDAD DE MEXICO", "QUERETARO": "SANTIAGO DE QUERETARO"}
+
+
+def _xy(lat, lon, lat0: float):
+    k = np.pi / 180.0 * EARTH_RADIUS_M
+    return np.column_stack([np.asarray(lon) * k * np.cos(np.radians(lat0)), np.asarray(lat) * k])
+
+
+def _compass(bearing: float) -> str:
+    return COMPASS[int(((bearing % 360) + 22.5) // 45) % 8]
+
+
+def load_catalog() -> tuple[pd.DataFrame, pd.DataFrame]:
+    plazas = pd.read_csv(OUT_DIR / "catalogo_casetas.csv")
+    elements = pd.read_csv(OUT_DIR / "elementos_casetas.csv")
+    return plazas, elements
+
+
+def clean_track(df: pd.DataFrame) -> pd.DataFrame:
+    df = df[(df["latitude"].abs() > 1) & (df["longitude"].abs() > 1)]
+    df = df.sort_values("gpsTimestamp").drop_duplicates("gpsTimestamp")
+    # descarta posiciones que implican un salto imposible respecto a la anterior válida
+    keep = np.ones(len(df), dtype=bool)
+    lat, lon, t = df["latitude"].to_numpy(), df["longitude"].to_numpy(), df["gpsTimestamp"].to_numpy() / 1000.0
+    xy = _xy(lat, lon, float(np.median(lat)) if len(lat) else 23.0)
+    last = 0
+    for i in range(1, len(df)):
+        dist = np.hypot(*(xy[i] - xy[last]))
+        dt = max(t[i] - t[last], 1.0)
+        if dist / dt * 3.6 > MAX_SPEED_KMH:
+            keep[i] = False
+        else:
+            last = i
+    return df[keep].reset_index(drop=True)
+
+
+def _circle_param(a: np.ndarray, b: np.ndarray, c: np.ndarray, r: float, entering: bool) -> float:
+    """Parámetro u en [0,1] donde el segmento a→b corta el círculo (c, r)."""
+    d = b - a
+    f = a - c
+    A = d @ d
+    if A == 0:
+        return 0.0
+    B = 2 * f @ d
+    C = f @ f - r * r
+    disc = B * B - 4 * A * C
+    if disc < 0:
+        return 0.0 if entering else 1.0
+    s = np.sqrt(disc)
+    u = (-B - s) / (2 * A) if entering else (-B + s) / (2 * A)
+    return float(np.clip(u, 0.0, 1.0))
+
+
+def _closest_on_segments(a: np.ndarray, b: np.ndarray, p: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Distancia mínima de cada segmento a→b al punto p y su parámetro u."""
+    d = b - a
+    dd = np.einsum("ij,ij->i", d, d)
+    u = np.where(dd > 0, np.einsum("ij,ij->i", p - a, d) / np.where(dd > 0, dd, 1), 0.0)
+    u = np.clip(u, 0.0, 1.0)
+    proj = a + d * u[:, None]
+    return np.hypot(*(proj - p).T), u
+
+
+def detect_crossings(track: pd.DataFrame, plazas: pd.DataFrame, elements: pd.DataFrame,
+                     road_tree, plaza_ids=None) -> list[dict]:
+    if len(track) < 2:
+        return []
+    lat0 = float(track["latitude"].median())
+    xy = _xy(track["latitude"], track["longitude"], lat0)
+    t = track["gpsTimestamp"].to_numpy() / 1000.0
+    st = track["serverTimestamp"].to_numpy() / 1000.0
+
+    plazas = plazas if plaza_ids is None else plazas[plazas["plaza_id"].isin(plaza_ids)]
+    pxy = _xy(plazas["lat"], plazas["lon"], lat0)
+    ptree = cKDTree(pxy)
+    pids = plazas["plaza_id"].to_numpy()
+    el_by_plaza = {pid: _xy(g["lat"], g["lon"], lat0) for pid, g in elements.groupby("plaza_id")}
+
+    a, b = xy[:-1], xy[1:]
+    seg_dt = np.diff(t)
+    seg_len = np.hypot(*(b - a).T)
+    seg_ok = (seg_dt > 0) & (seg_dt <= MAX_SEGMENT_S)
+    mid = (a + b) / 2
+
+    # segmentos que tocan cada plaza
+    touches: dict[int, list[int]] = {}
+    for s in np.flatnonzero(seg_ok):
+        for j in ptree.query_ball_point(mid[s], GEOFENCE_M + seg_len[s] / 2):
+            dist, _ = _closest_on_segments(a[s:s + 1], b[s:s + 1], pxy[j])
+            if dist[0] <= GEOFENCE_M:
+                touches.setdefault(j, []).append(s)
+
+    cum_m = np.concatenate([[0.0], np.cumsum(np.where(seg_ok, seg_len, 0.0))])
+    events = []
+    for j, segs in touches.items():
+        # visitas = corridas de segmentos consecutivos
+        runs, cur = [], [segs[0]]
+        for s in segs[1:]:
+            if s == cur[-1] + 1:
+                cur.append(s)
+            else:
+                runs.append(cur)
+                cur = [s]
+        runs.append(cur)
+        center = pxy[j]
+        booths = el_by_plaza.get(pids[j], center[None, :])
+        for run in runs:
+            ra, rb = a[run], b[run]
+            # cruce: punto de la trayectoria más cercano a cualquier caseta de la plaza
+            best = (np.inf, None, None)
+            for booth in booths:
+                dist, u = _closest_on_segments(ra, rb, booth)
+                k = int(np.argmin(dist))
+                if dist[k] < best[0]:
+                    best = (float(dist[k]), k, float(u[k]))
+            if best[0] > CROSS_MAX_M:
+                continue
+            _, k, u = best
+            s_cross = run[k]
+            t_cross = t[s_cross] + u * seg_dt[s_cross]
+
+            s_in, s_out = run[0], run[-1]
+            inside_first = np.hypot(*(a[s_in] - center)) <= GEOFENCE_M
+            inside_last = np.hypot(*(b[s_out] - center)) <= GEOFENCE_M
+            u_in = 0.0 if inside_first else _circle_param(a[s_in], b[s_in], center, GEOFENCE_M, True)
+            u_out = 1.0 if inside_last else _circle_param(a[s_out], b[s_out], center, GEOFENCE_M, False)
+            t_in = t[s_in] + u_in * seg_dt[s_in]
+            t_out = t[s_out] + u_out * seg_dt[s_out]
+
+            speeds = seg_len[run] / np.maximum(seg_dt[run], 1) * 3.6
+            stop_s = float(seg_dt[run][speeds < STOP_SPEED_KMH].sum())
+
+            # rumbo en el cruce: de la posición previa a la siguiente alrededor del segmento
+            p0, p1 = xy[max(s_cross - 1, s_in)], xy[min(s_cross + 2, s_out + 1)]
+            if np.allclose(p0, p1):
+                p0, p1 = a[s_cross], b[s_cross]
+            bearing = float(np.degrees(np.arctan2(p1[0] - p0[0], p1[1] - p0[1])) % 360)
+
+            exit_road, look_end = _exit_road(track, xy, cum_m, s_out + 1, road_tree, lat0)
+            lat_arr, lon_arr = track["latitude"].to_numpy(), track["longitude"].to_numpy()
+
+            def at(seg: int, u_: float) -> list[float]:
+                return [round(float(lat_arr[seg] + u_ * (lat_arr[seg + 1] - lat_arr[seg])), 6),
+                        round(float(lon_arr[seg] + u_ * (lon_arr[seg + 1] - lon_arr[seg])), 6)]
+
+            lo, hi = max(s_in - 2, 0), max(look_end, s_out + 2)
+            events.append({
+                "assetId": int(track["assetId"].iloc[0]),
+                "clientId": int(track["clientId"].iloc[0]),
+                "plaza_id": int(pids[j]),
+                "t_entry": t_in,
+                "t_cross": t_cross,
+                "t_exit": t_out,
+                "entorno_s": round(t_out - t_in),
+                "aproximacion_espera_s": round(t_cross - t_in),
+                "salida_s": round(t_out - t_cross),
+                "detencion_s": round(stop_s),
+                "cross_dist_m": round(best[0]),
+                "bearing": round(bearing),
+                "rumbo": _compass(bearing),
+                "n_points_inside": int(sum(np.hypot(*(xy[i] - center)) <= GEOFENCE_M
+                                           for i in range(s_in, s_out + 2))),
+                "max_segment_s": int(seg_dt[run].max()),
+                "entry_censored": bool(inside_first),
+                "exit_censored": bool(inside_last),
+                "max_server_delay_s": int(np.max(st[s_in:s_out + 2] - t[s_in:s_out + 2])),
+                "exit_road": exit_road,
+                # rumbo del tramo de salida (cruce → fin del tramo revisado): distingue ramales
+                "bearing_salida": round(float(_bearing_dist(*at(s_cross, u),
+                                                            lat_arr[min(hi, len(track) - 1)],
+                                                            lon_arr[min(hi, len(track) - 1)])[0])),
+                "_entry_pt": at(s_in, u_in),
+                "_cross_pt": at(s_cross, u),
+                "_exit_pt": at(s_out, u_out),
+                "_track": [[round(float(lat_arr[i]), 6), round(float(lon_arr[i]), 6), int(t[i])]
+                           for i in range(lo, min(hi, len(track) - 1) + 1)],
+            })
+    return events
+
+
+def _exit_road(track, xy, cum_m, start_idx, road_tree, lat0) -> tuple[str | None, int]:
+    """Carretera más frecuente después de la salida e índice final del tramo revisado."""
+    if start_idx >= len(track):
+        return None, start_idx
+    end = int(np.searchsorted(cum_m, cum_m[start_idx] + EXIT_LOOKAHEAD_M, side="right"))
+    idx = np.arange(start_idx, min(end + 1, len(track)))
+    if road_tree is None or len(idx) == 0:
+        return None, start_idx
+    tree, road_labels, tree_lat0 = road_tree
+    pts = _xy(track["latitude"].to_numpy()[idx], track["longitude"].to_numpy()[idx], tree_lat0)
+    dist, nearest = tree.query(pts)
+    names = [road_labels[n][1] for n, d in zip(nearest, dist) if d <= ROAD_MATCH_M]
+    return (Counter(names).most_common(1)[0][0] if names else None), int(idx[-1])
+
+
+def _norm(text: str) -> str:
+    text = unicodedata.normalize("NFKD", str(text)).encode("ascii", "ignore").decode()
+    return re.sub(r"\s+", " ", re.sub(r"[^A-Z0-9 ]", " ", text.upper())).strip()
+
+
+def load_localities() -> pd.DataFrame:
+    elements = json.loads((OUT_DIR / "localidades_osm.json").read_text())["elements"]
+    rows = []
+    for el in elements:
+        tags = el.get("tags", {})
+        if "name" not in tags or "lat" not in el:
+            continue
+        try:
+            pop = int(re.sub(r"[^0-9]", "", tags.get("population", "")) or 0)
+        except ValueError:
+            pop = 0
+        if not pop:
+            pop = 100_000 if tags.get("place") == "city" else 10_000
+        rows.append({"name": tags["name"], "norm": _norm(tags["name"]), "lat": el["lat"], "lon": el["lon"],
+                     "place": tags.get("place"), "population": pop})
+    return pd.DataFrame(rows)
+
+
+def _bearing_dist(lat1, lon1, lat2, lon2):
+    """Rumbo (grados) y distancia (km) aproximados de (lat1, lon1) a cada destino."""
+    dx = (np.asarray(lon2) - lon1) * np.cos(np.radians(lat1)) * 111.32
+    dy = (np.asarray(lat2) - lat1) * 110.57
+    return np.degrees(np.arctan2(dx, dy)) % 360, np.hypot(dx, dy)
+
+
+def _angle_diff(a, b):
+    return np.abs((np.asarray(a) - b + 180) % 360 - 180)
+
+
+def compatible_destinations(lat: float, lon: float, bearing: float, exit_road: str | None,
+                            localities: pd.DataFrame, limit: int = 3) -> tuple[list[str], str]:
+    """Ciudades hacia las que puede continuar el vehículo.
+
+    1. Las localidades nombradas en la carretera de salida ('MEXICO - QUERETARO')
+       que quedan en la dirección del rumbo (método 'carretera').
+    2. Si ninguna sirve, las ciudades más pobladas dentro de un cono alrededor del
+       rumbo (método 'rumbo'), que son solo alternativas compatibles.
+    """
+    if exit_road:
+        found = []
+        for part in re.split(r"\s+-\s+|\(|\)", exit_road):
+            key = _norm(re.sub(r"\b(ENT|CARR|LIBRAMIENTO|DIRECTO|ENTRONQUE)\b\.?", " ", part, flags=re.I))
+            key = CITY_ALIASES.get(key, key)
+            if len(key) < 4:
+                continue
+            match = localities[localities["norm"] == key]
+            if match.empty:
+                match = localities[localities["norm"].str.contains(rf"\b{re.escape(key)}\b", regex=True)]
+            if match.empty:
+                continue
+            # hay localidades homónimas en todo el país: se toma la más cercana que sea compatible
+            brg, dist = _bearing_dist(lat, lon, match["lat"], match["lon"])
+            ok = (dist >= DEST_MIN_KM) & (dist <= CONE_MAX_KM) & (_angle_diff(brg, bearing) <= DEST_MAX_ANGLE)
+            if ok.any():
+                k = int(np.argmin(np.where(ok, dist, np.inf)))
+                found.append((float(_angle_diff(brg[k], bearing)), match["name"].iloc[k]))
+        if found:
+            return [n for _, n in sorted(set(found))][:limit], "carretera"
+    cities = localities[localities["place"] == "city"]
+    brg, dist = _bearing_dist(lat, lon, cities["lat"], cities["lon"])
+    ok = (_angle_diff(brg, bearing) <= CONE_MAX_ANGLE) & (dist >= CONE_MIN_KM) & (dist <= CONE_MAX_KM)
+    cand = cities[ok].assign(score=cities["population"][ok] / np.sqrt(dist[ok]))
+    return cand.nlargest(limit, "score")["name"].tolist(), "rumbo"
+
+
+def merge_overlapping(events: pd.DataFrame) -> pd.DataFrame:
+    """Un mismo paso puede tocar 2-3 plazas del catálogo a menos de 2 km entre sí
+    (cuerpos A/B, casetas de sentido separado, duplicados de OSM). Las visitas de
+    un vehículo que se traslapan en el tiempo se reducen a la de la caseta más
+    cercana a la trayectoria; las demás quedan en plazas_alternas."""
+    events = events.sort_values(["clientId", "assetId", "t_entry"]).reset_index(drop=True)
+    group = np.zeros(len(events), dtype=int)
+    g, end, key = 0, -np.inf, None
+    for i, row in enumerate(events.itertuples()):
+        k = (row.clientId, row.assetId)
+        if k != key or row.t_entry > end:
+            g += 1
+            end, key = row.t_exit, k
+        else:
+            end = max(end, row.t_exit)
+        group[i] = g
+    events["grupo"] = group
+    keep = events.loc[events.groupby("grupo")["cross_dist_m"].idxmin()].copy()
+    alternates = events.groupby("grupo")["plaza_id"].apply(list)
+    keep["plazas_alternas"] = [
+        ";".join(str(p) for p in alternates[gr] if p != pid) for gr, pid in zip(keep["grupo"], keep["plaza_id"])
+    ]
+    return keep.drop(columns="grupo").reset_index(drop=True)
+
+
+def assign_direction(events: pd.DataFrame, plazas: pd.DataFrame, localities: pd.DataFrame) -> pd.DataFrame:
+    """Separa los cruces de cada plaza en dos sentidos opuestos por su eje principal
+    y nombra cada sentido con la ciudad compatible más frecuente."""
+    events = events.copy()
+    events["sentido"] = None
+    loc = plazas.set_index("plaza_id")[["lat", "lon"]]
+    for pid, grp in events.groupby("plaza_id"):
+        theta = np.radians(grp["bearing"].to_numpy())
+        axis = np.angle(np.exp(2j * theta).mean()) / 2   # eje (mod 180°)
+        along = np.cos(theta - axis) >= 0
+        for flag in (True, False):
+            sel = grp.index[along == flag]
+            if not len(sel):
+                continue
+            mean_b = float(np.degrees(np.angle(np.exp(1j * np.radians(events.loc[sel, "bearing"])).mean())) % 360)
+            roads = events.loc[sel, "exit_road"].dropna()
+            main_road = roads.mode().iloc[0] if len(roads) else None
+            dests, _ = compatible_destinations(loc.at[pid, "lat"], loc.at[pid, "lon"], mean_b, main_road,
+                                               localities, limit=1)
+            label = f"hacia {dests[0]} ({_compass(mean_b)})" if dests else f"hacia {_compass(mean_b)}"
+            events.loc[sel, "sentido"] = label
+    return events
+
+
+def summarize(events: pd.DataFrame, plazas: pd.DataFrame) -> pd.DataFrame:
+    def q(s, p):
+        return float(np.percentile(s, p)) if len(s) else np.nan
+
+    rows = []
+    for (pid, sentido), g in events.groupby(["plaza_id", "sentido"]):
+        good = g[~g["entry_censored"] & ~g["exit_censored"] & (g["max_segment_s"] <= GAP_FLAG_S)
+                 & ~g["estancia_larga"]]
+        row = {"plaza_id": pid, "sentido": sentido, "n_cruces": len(g), "n_cruces_precisos": len(good),
+               "n_assets": g["assetId"].nunique()}
+        for col in ("entorno_s", "aproximacion_espera_s", "detencion_s"):
+            row[f"{col}_mediana"] = q(good[col], 50)
+            row[f"{col}_p25"] = q(good[col], 25)
+            row[f"{col}_p75"] = q(good[col], 75)
+        row["salida_principal"] = g["exit_road"].mode().iloc[0] if g["exit_road"].notna().any() else None
+        rows.append(row)
+    out = pd.DataFrame(rows)
+    return plazas[["plaza_id", "name", "road_name"]].merge(out, on="plaza_id")
+
+
+def write_map(ev: pd.DataFrame, plazas: pd.DataFrame, elements: pd.DataFrame, path: Path, label: str) -> None:
+    total = len(ev)
+    shown = ev if total <= MAP_MAX_EVENTS else ev.sample(MAP_MAX_EVENTS, random_state=0).sort_values(["assetId", "t_cross"])
+    used = shown["plaza_id"].unique().tolist()
+    used += [int(a) for alt in shown["plazas_alternas"].dropna() for a in str(alt).split(";") if a]
+    booths = elements[elements["plaza_id"].isin(used)].groupby("plaza_id")
+    plaza_info = {}
+    for row in plazas[plazas["plaza_id"].isin(used)].itertuples():
+        pts = booths.get_group(row.plaza_id)[["lat", "lon"]].round(6).values.tolist() \
+            if row.plaza_id in booths.groups else []
+        plaza_info[int(row.plaza_id)] = {"name": row.name if isinstance(row.name, str) else None,
+                                         "lat": row.lat, "lon": row.lon, "booths": pts}
+    cols = ["plaza_id", "name", "road_name", "assetId", "clientId", "t_entry", "t_cross", "t_exit", "entorno_s",
+            "aproximacion_espera_s", "salida_s", "detencion_s", "cross_dist_m", "bearing", "rumbo", "sentido",
+            "n_points_inside", "max_segment_s", "entry_censored", "exit_censored", "estancia_larga",
+            "max_server_delay_s", "exit_road", "destinos_posibles", "destino_metodo", "plazas_alternas",
+            "_entry_pt", "_cross_pt", "_exit_pt", "_track"]
+    records = json.loads(shown[cols].to_json(orient="records"))
+    data = {"title": f"Cruces por casetas · {label.replace('_', ' ')}", "geofence_m": GEOFENCE_M,
+            "gap_flag_s": GAP_FLAG_S, "plazas": plaza_info, "events": records,
+            "truncated": total if total > MAP_MAX_EVENTS else None}
+    template = Path(__file__).with_name("mapa_casetas_template.html").read_text(encoding="utf-8")
+    path.write_text(template.replace("__DATA__", json.dumps(data, ensure_ascii=False, separators=(",", ":"))),
+                    encoding="utf-8")
+
+
+def load_positions(con, where: str, params: list) -> pd.DataFrame:
+    return con.execute(
+        f"""SELECT assetId, clientId, latitude, longitude, gpsTimestamp, serverTimestamp
+            FROM pos_raw WHERE {where}""",
+        params,
+    ).df()
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--client-id", type=int)
+    parser.add_argument("--asset-id", type=int)
+    parser.add_argument("--plaza-id", type=int)
+    parser.add_argument("--max-assets", type=int, default=None,
+                        help="modo --plaza-id: limitar a los N assets con más posiciones")
+    args = parser.parse_args()
+
+    plazas, elements = load_catalog()
+    con = duckdb.connect(str(get_default_duckdb_path()), read_only=True)
+    road_tree = build_road_tree(con)
+
+    if args.plaza_id is not None:
+        p = plazas.set_index("plaza_id").loc[args.plaza_id]
+        label = f"plaza_{args.plaza_id}"
+        print(f"Plaza {args.plaza_id}: {p['name']} ({p['road_name']})")
+        pos = load_positions(
+            con,
+            "latitude BETWEEN ? AND ? AND longitude BETWEEN ? AND ?",
+            [p.lat - PLAZA_BBOX_DEG, p.lat + PLAZA_BBOX_DEG, p.lon - PLAZA_BBOX_DEG, p.lon + PLAZA_BBOX_DEG],
+        )
+        plaza_ids = [args.plaza_id]
+    elif args.client_id is not None and args.asset_id is not None:
+        label = f"asset_{args.client_id}_{args.asset_id}"
+        pos = load_positions(con, "clientId = ? AND assetId = ?", [args.client_id, args.asset_id])
+        plaza_ids = None
+    else:
+        parser.error("usa --plaza-id o --client-id junto con --asset-id")
+
+    print(f"  {len(pos):,} posiciones, {pos['assetId'].nunique()} assets")
+    groups = pos.groupby(["clientId", "assetId"])
+    if args.max_assets:
+        top = groups.size().nlargest(args.max_assets).index
+        groups = ((k, g) for k, g in groups if k in set(top))
+
+    events = []
+    for _, g in groups:
+        events.extend(detect_crossings(clean_track(g), plazas, elements, road_tree, plaza_ids))
+    if not events:
+        print("Sin cruces detectados.")
+        return
+
+    localities = load_localities()
+    ev = merge_overlapping(pd.DataFrame(events))
+    ev = assign_direction(ev, plazas, localities)
+    ev["estancia_larga"] = ev["detencion_s"] > LONG_STAY_S
+    loc = plazas.set_index("plaza_id")
+    dest = [compatible_destinations(loc.at[r.plaza_id, "lat"], loc.at[r.plaza_id, "lon"], r.bearing_salida, r.exit_road,
+                                    localities) for r in ev.itertuples()]
+    ev["destinos_posibles"] = ["; ".join(d) for d, _ in dest]
+    ev["destino_metodo"] = [m for _, m in dest]
+    for col in ("t_entry", "t_cross", "t_exit"):
+        ev[col] = pd.to_datetime(ev[col], unit="s", utc=True).dt.tz_convert(LOCAL_TZ).dt.strftime("%Y-%m-%d %H:%M:%S")
+    ev = plazas[["plaza_id", "name", "road_name"]].merge(ev, on="plaza_id").sort_values(["assetId", "t_cross"])
+    # si la caseta más cercana no tiene nombre en OSM, se usa el de una plaza alterna del mismo paso
+    names = plazas.set_index("plaza_id")["name"]
+    for i, row in ev[ev["name"].isna() & ev["plazas_alternas"].astype(bool)].iterrows():
+        alt = [names.get(int(a)) for a in str(row["plazas_alternas"]).split(";") if a]
+        alt = [n for n in alt if isinstance(n, str)]
+        if alt:
+            ev.at[i, "name"] = alt[0]
+
+    out = OUT_DIR / label
+    out.mkdir(parents=True, exist_ok=True)
+    write_map(ev, plazas, elements, out / "mapa_cruces.html", label)
+    ev.drop(columns=[c for c in ev.columns if c.startswith("_")]).to_csv(
+        out / "cruces.csv", index=False)
+    summary = summarize(ev, plazas)
+    summary.to_csv(out / "resumen_plaza_sentido.csv", index=False)
+    print(f"  {len(ev)} cruces en {ev['plaza_id'].nunique()} plazas -> {out}")
+
+
+if __name__ == "__main__":
+    main()

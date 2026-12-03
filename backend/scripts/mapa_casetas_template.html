@@ -1,0 +1,179 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cruces por casetas</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<style>
+  :root {
+    --bg: #f8fafc; --panel: #ffffff; --text: #0f172a; --muted: #64748b; --line: #e2e8f0; --sel: #eff6ff;
+    --s0: #2563eb; --s1: #7c3aed; --track: #475569; --geo: #0d9488;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; font: 13px/1.4 system-ui, -apple-system, Segoe UI, sans-serif; color: var(--text); background: var(--bg); }
+  .app { display: grid; grid-template-columns: 460px 1fr; height: 100%; }
+  aside { display: flex; flex-direction: column; border-right: 1px solid var(--line); background: var(--panel); min-height: 0; }
+  header { padding: 12px 14px 8px; border-bottom: 1px solid var(--line); }
+  h1 { font-size: 15px; margin: 0 0 8px; }
+  .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 6px; }
+  select { font: inherit; padding: 4px 6px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); color: var(--text); max-width: 220px; }
+  label.chk { display: inline-flex; gap: 4px; align-items: center; cursor: pointer; user-select: none; }
+  .stats { color: var(--muted); font-size: 12px; }
+  .list { overflow: auto; flex: 1; min-height: 0; }
+  table { width: 100%; border-collapse: collapse; }
+  th { position: sticky; top: 0; background: var(--panel); text-align: left; font-weight: 600; color: var(--muted); font-size: 11px; padding: 6px 8px; border-bottom: 1px solid var(--line); }
+  td { padding: 5px 8px; border-bottom: 1px solid var(--line); vertical-align: top; white-space: nowrap; }
+  td.name { white-space: normal; max-width: 150px; }
+  tr.r { cursor: pointer; }
+  tr.r:hover { background: #f1f5f9; }
+  tr.r.sel { background: var(--sel); }
+  .badge { display: inline-block; padding: 1px 6px; border-radius: 10px; color: #fff; font-size: 11px; font-weight: 600; }
+  .num { text-align: right; font-variant-numeric: tabular-nums; }
+  .flag { color: var(--muted); font-size: 11px; }
+  .detail { border-top: 1px solid var(--line); padding: 10px 14px; max-height: 45%; overflow: auto; font-size: 12px; }
+  .detail h2 { font-size: 13px; margin: 0 0 6px; }
+  .detail dl { display: grid; grid-template-columns: 170px 1fr; gap: 2px 8px; margin: 0; }
+  .detail dt { color: var(--muted); } .detail dd { margin: 0; overflow-wrap: anywhere; }
+  .hint { color: var(--muted); font-size: 11px; margin-top: 6px; }
+  #map { height: 100%; }
+  .legend { background: var(--panel); padding: 6px 8px; border-radius: 6px; box-shadow: 0 1px 4px rgba(0,0,0,.2); font-size: 12px; line-height: 1.6; }
+  .legend i { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 6px; vertical-align: -1px; }
+  @media (max-width: 800px) { .app { grid-template-columns: 1fr; grid-template-rows: 55% 45%; } aside { border-right: 0; } }
+</style>
+</head>
+<body>
+<div class="app">
+  <aside>
+    <header>
+      <h1 id="title"></h1>
+      <div class="row">
+        <select id="fPlaza"></select>
+        <select id="fSentido"></select>
+      </div>
+      <div class="row">
+        <label class="chk"><input type="checkbox" id="fStop"> solo con detención</label>
+        <label class="chk"><input type="checkbox" id="fPrecise"> solo tiempos precisos</label>
+      </div>
+      <div class="stats" id="stats"></div>
+    </header>
+    <div class="list"><table>
+      <thead><tr><th>Cruce</th><th>Asset</th><th>Caseta</th><th>Sentido</th><th class="num">Entorno</th><th class="num">Detenido</th></tr></thead>
+      <tbody id="rows"></tbody>
+    </table></div>
+    <div class="detail" id="detail"><div class="hint">Elige un cruce para ver su trayectoria. Tiempos interpolados entre posiciones GPS (una cada 1–2 min).</div></div>
+  </aside>
+  <div id="map"></div>
+</div>
+<script>
+const DATA = __DATA__;
+const $ = id => document.getElementById(id);
+const fmtMin = s => s == null ? '–' : (s / 60).toFixed(1) + ' min';
+const median = a => { if (!a.length) return null; const b = [...a].sort((x, y) => x - y); const m = b.length >> 1; return b.length % 2 ? b[m] : (b[m - 1] + b[m]) / 2; };
+const precise = e => !e.entry_censored && !e.exit_censored && e.max_segment_s <= DATA.gap_flag_s && !e.estancia_larga;
+
+$('title').textContent = DATA.title;
+const plazaIds = [...new Set(DATA.events.map(e => e.plaza_id))];
+$('fPlaza').innerHTML = '<option value="">Todas las casetas</option>' + plazaIds
+  .map(id => `<option value="${id}">${DATA.plazas[id].name || 'Plaza ' + id}</option>`).join('');
+
+// color por sentido dentro de cada plaza
+const sentidoColor = {};
+for (const id of plazaIds) {
+  [...new Set(DATA.events.filter(e => e.plaza_id === id).map(e => e.sentido))].sort()
+    .forEach((s, i) => sentidoColor[id + '|' + s] = i % 2 ? 'var(--s1)' : 'var(--s0)');
+}
+
+function refreshSentidos() {
+  const pid = $('fPlaza').value;
+  const s = [...new Set(DATA.events.filter(e => !pid || e.plaza_id == pid).map(e => e.sentido))].sort();
+  $('fSentido').innerHTML = '<option value="">Ambos sentidos</option>' + s.map(x => `<option>${x}</option>`).join('');
+}
+
+const map = L.map('map', { preferCanvas: true });
+L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19, attribution: '&copy; OpenStreetMap' }).addTo(map);
+const layer = L.layerGroup().addTo(map);
+const legend = L.control({ position: 'bottomright' });
+legend.onAdd = () => { const d = L.DomUtil.create('div', 'legend');
+  d.innerHTML = '<i style="background:#0d9488"></i>geocerca 2 km<br><i style="background:#475569"></i>casetas OSM<br>' +
+    '<i style="background:#16a34a"></i>entrada<br><i style="background:#0f172a"></i>cruce<br><i style="background:#64748b"></i>salida'; return d; };
+legend.addTo(map);
+
+let current = [];
+function render() {
+  const pid = $('fPlaza').value, sen = $('fSentido').value;
+  current = DATA.events.filter(e => (!pid || e.plaza_id == pid) && (!sen || e.sentido === sen)
+    && (!$('fStop').checked || e.detencion_s > 0) && (!$('fPrecise').checked || precise(e)));
+  const good = current.filter(precise);
+  $('stats').textContent = `${current.length} cruces · ${new Set(current.map(e => e.assetId)).size} assets · ` +
+    `mediana entorno ${fmtMin(median(good.map(e => e.entorno_s)))} · mediana aproximación ${fmtMin(median(good.map(e => e.aproximacion_espera_s)))}` +
+    (DATA.truncated ? ` · mapa limitado a ${DATA.events.length} de ${DATA.truncated} cruces` : '');
+  $('rows').innerHTML = current.map((e, i) => `<tr class="r" data-i="${i}">
+      <td>${e.t_cross.slice(0, 16)}</td><td>${e.assetId}</td>
+      <td class="name">${e.name || 'Plaza ' + e.plaza_id}</td>
+      <td><span class="badge" style="background:${sentidoColor[e.plaza_id + '|' + e.sentido]}">${e.sentido}</span></td>
+      <td class="num">${fmtMin(e.entorno_s)}${precise(e) ? '' : ' <span class="flag">*</span>'}</td>
+      <td class="num">${e.detencion_s ? fmtMin(e.detencion_s) : '–'}</td></tr>`).join('');
+  if (pid) { const p = DATA.plazas[pid]; layer.clearLayers(); drawPlaza(p); map.setView([p.lat, p.lon], 13); }
+}
+
+function drawPlaza(p) {
+  L.circle([p.lat, p.lon], { radius: DATA.geofence_m, color: '#0d9488', weight: 1.5, fillOpacity: 0.05 }).addTo(layer);
+  for (const b of p.booths) L.circleMarker(b, { radius: 4, color: '#475569', fillOpacity: 1, weight: 1 }).addTo(layer)
+    .bindTooltip(p.name || 'caseta sin nombre');
+}
+
+function show(i) {
+  document.querySelectorAll('tr.r.sel').forEach(r => r.classList.remove('sel'));
+  document.querySelector(`tr.r[data-i="${i}"]`)?.classList.add('sel');
+  const e = current[i], p = DATA.plazas[e.plaza_id];
+  layer.clearLayers();
+  drawPlaza(p);
+  const color = sentidoColor[e.plaza_id + '|' + e.sentido];
+  const pts = e._track.map(q => [q[0], q[1]]);
+  L.polyline(pts, { color, weight: 4, opacity: 0.85 }).addTo(layer);
+  for (const q of e._track) {
+    const t = new Date(q[2] * 1000).toLocaleTimeString('es-MX', { timeZone: 'America/Mexico_City' });
+    L.circleMarker([q[0], q[1]], { radius: 3, color: '#0f172a', weight: 1, fillColor: '#fff', fillOpacity: 1 }).addTo(layer).bindTooltip('GPS ' + t);
+  }
+  L.circleMarker(e._entry_pt, { radius: 6, color: '#16a34a', fillOpacity: 1 }).addTo(layer).bindTooltip('entrada ' + e.t_entry.slice(11));
+  L.circleMarker(e._cross_pt, { radius: 7, color: '#0f172a', fillOpacity: 1 }).addTo(layer).bindTooltip('cruce ' + e.t_cross.slice(11));
+  L.circleMarker(e._exit_pt, { radius: 6, color: '#64748b', fillOpacity: 1 }).addTo(layer).bindTooltip('salida ' + e.t_exit.slice(11));
+  map.fitBounds(L.latLngBounds(pts.concat([[p.lat, p.lon]])).pad(0.15));
+  const flags = [];
+  if (e.estancia_larga) flags.push('estancia larga (detenido > 1 h): no cuenta en medianas');
+  if (e.entry_censored || e.exit_censored) flags.push('la trayectoria empieza o termina dentro de la geocerca');
+  if (e.max_segment_s > DATA.gap_flag_s) flags.push(`hueco de ${Math.round(e.max_segment_s / 60)} min entre posiciones`);
+  $('detail').innerHTML = `<h2>${e.name || 'Plaza ' + e.plaza_id} · ${e.sentido}</h2><dl>
+    <dt>Asset / cliente</dt><dd>${e.assetId} / ${e.clientId}</dd>
+    <dt>Carretera de la caseta</dt><dd>${e.road_name || '–'}</dd>
+    <dt>Entrada · cruce · salida</dt><dd>${e.t_entry.slice(11)} · ${e.t_cross.slice(11)} · ${e.t_exit.slice(11)} (${e.t_cross.slice(0, 10)})</dd>
+    <dt>Tiempo en el entorno</dt><dd>${fmtMin(e.entorno_s)}</dd>
+    <dt>Aproximación y espera</dt><dd>${fmtMin(e.aproximacion_espera_s)}</dd>
+    <dt>Salida</dt><dd>${fmtMin(e.salida_s)}</dd>
+    <dt>Detención observada</dt><dd>${e.detencion_s ? fmtMin(e.detencion_s) : 'ninguna'}</dd>
+    <dt>Rumbo en el cruce</dt><dd>${e.bearing}° (${e.rumbo})</dd>
+    <dt>Carretera de salida</dt><dd>${e.exit_road || 'sin coincidencia en carreteras_raw'}</dd>
+    <dt>Destinos posibles</dt><dd>${e.destinos_posibles || '–'} <span class="flag">(${e.destino_metodo === 'carretera' ? 'por la carretera de salida' : 'solo por rumbo'})</span></dd>
+    <dt>Posiciones en la geocerca</dt><dd>${e.n_points_inside} · máx. ${Math.round(e.max_segment_s)} s entre posiciones · distancia a la caseta ${e.cross_dist_m} m</dd>
+    <dt>Retraso de servidor máx.</dt><dd>${e.max_server_delay_s} s</dd>
+    ${e.plazas_alternas ? `<dt>Otras plazas del paso</dt><dd>${String(e.plazas_alternas).split(';').map(id => DATA.plazas[id]?.name || 'Plaza ' + id).join(', ')}</dd>` : ''}
+    </dl>${flags.length ? '<div class="hint">⚠ ' + flags.join(' · ') + '</div>' : ''}`;
+}
+
+$('rows').addEventListener('click', ev => { const tr = ev.target.closest('tr.r'); if (tr) show(+tr.dataset.i); });
+$('fPlaza').addEventListener('change', () => { refreshSentidos(); render(); });
+for (const id of ['fSentido', 'fStop', 'fPrecise']) $(id).addEventListener('change', render);
+refreshSentidos();
+if (plazaIds.length === 1) $('fPlaza').value = plazaIds[0];
+render();
+if (!$('fPlaza').value) {
+  const all = plazaIds.map(id => [DATA.plazas[id].lat, DATA.plazas[id].lon]);
+  map.fitBounds(L.latLngBounds(all).pad(0.1));
+  for (const id of plazaIds) drawPlaza(DATA.plazas[id]);
+}
+if (current.length) show(0);
+</script>
+</body>
+</html>
