@@ -243,6 +243,13 @@ export default function TollsPanel({ apiBase }) {
         {data?.has_map && <button onClick={openMap}>Ver mapa ↗</button>}
         {loading && <span style={{ fontSize: 13, color: '#6b7280' }}>Cargando…</span>}
       </div>
+      {data && !data.label.startsWith('plaza_') && !data.label.includes('_plaza_') && (
+        <p style={{ fontSize: 12, color: '#6b7280', marginTop: -4 }}>
+          {data.viajes.length
+            ? `Viajes tomados de: ${(data.viajes_fuente || []).join(', ') || 'una corrida anterior a este registro'}.`
+            : 'Sin viajes base → base para estos assets: calcúlalos en la pestaña Viajes y vuelve a calcular los cruces para tener el costo por viaje.'}
+        </p>
+      )}
 
       {data && (
         <>

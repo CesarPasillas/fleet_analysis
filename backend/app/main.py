@@ -11,7 +11,7 @@ from pathlib import Path
 import pandas as pd
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, Response
 from dotenv import load_dotenv
 
 from app.analytics_store import (
@@ -41,6 +41,10 @@ from app.route_duration_patterns import build_route_duration_patterns, evaluate_
 from app.pos_reader import get_pos_directory, list_pos_csv_files
 from app.route_detection import detect_routes_by_asset_client
 from app.route_cache import get_cached_routes, store_cached_routes, clear_route_cache, coverage_cache_info
+from app.trips_service import (
+    get_map_file as trips_map_file, get_result as trips_result, get_status as trips_status,
+    list_results as trips_results, start_job as trips_start_job,
+)
 from app.toll_service import (
     get_catalog as toll_catalog, get_map_html as toll_map_html, get_result as toll_result,
     get_status as toll_status, list_results as toll_results, start_job as toll_start_job,
@@ -1231,6 +1235,56 @@ def tolls_map(label: str) -> HTMLResponse:
     """Mapa de cruces (geocerca, trayectoria y marcas de entrada, cruce y salida)."""
     try:
         return HTMLResponse(toll_map_html(label))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+# ── Rutas inicio/fin, viajes base→base y escalas ──────────────────────────────
+
+@app.get("/trips/results")
+def trips_results_endpoint() -> dict:
+    """Corridas de viajes: las calculadas en la app (data/viajes/) y las versionadas en docs/."""
+    return {"results": trips_results()}
+
+
+@app.post("/trips/compute")
+def trips_compute(client_id: int, asset_ids: str | None = None, workers: int = 2, poi: bool = False) -> dict:
+    """Lanza en segundo plano la detección de rutas (corte en el punto de retorno), viajes
+    base→base y escalas de los assets de un cliente (asset_ids separados por comas; vacío =
+    todos los del cliente). poi=true consulta POIs de OSM en las escalas (lento, requiere red)."""
+    try:
+        ids = [int(x) for x in asset_ids.split(",") if x.strip()] if asset_ids else None
+        return trips_start_job(client_id, ids, workers, poi)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@app.get("/trips/status")
+def trips_status_endpoint(label: str) -> dict:
+    return trips_status(label)
+
+
+@app.get("/trips")
+def trips_endpoint(label: str) -> dict:
+    """Viajes, escalas, bases y resumen por asset de una corrida (label = data/<carpeta> o docs/<carpeta>)."""
+    try:
+        return trips_result(label)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@app.get("/trips/files/{root}/{name}/{path:path}")
+def trips_map_file_endpoint(root: str, name: str, path: str) -> Response:
+    """mapa_rutas.html y sus datos por asset (mapa_datos/a_<asset>.js), con las rutas relativas del mapa."""
+    try:
+        content, media = trips_map_file(f"{root}/{name}", path)
+        return Response(content, media_type=media)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except FileNotFoundError as exc:

@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import TollsPanel from './components/TollsPanel.jsx'
+import TripsPanel from './components/TripsPanel.jsx'
 
 const API_BASE = import.meta.env.VITE_API_BASE || 'http://127.0.0.1:8000'
 
@@ -4422,6 +4423,15 @@ renderList(allRoads);
         <button
           type="button"
           role="tab"
+          aria-selected={activeMenu === 'viajes'}
+          className={`menu-tab ${activeMenu === 'viajes' ? 'active' : ''}`}
+          onClick={() => setActiveMenu('viajes')}
+        >
+          Viajes
+        </button>
+        <button
+          type="button"
+          role="tab"
           aria-selected={activeMenu === 'casetas'}
           className={`menu-tab ${activeMenu === 'casetas' ? 'active' : ''}`}
           onClick={() => setActiveMenu('casetas')}
@@ -6712,6 +6722,8 @@ if(bounds.length)map.fitBounds(L.latLngBounds(bounds),{padding:[30,30]});
           })()}
         </section>
       )}
+
+      {activeMenu === 'viajes' && <TripsPanel apiBase={API_BASE} />}
 
       {activeMenu === 'casetas' && <TollsPanel apiBase={API_BASE} />}
 

@@ -730,22 +730,31 @@ def result_label(tipo: str, client_id: int | None = None, asset_ids: list[int] |
 
 
 def find_trips(client_id: int, asset_ids: list[int]) -> pd.DataFrame | None:
-    """Viajes base→base (viajes.csv de detect_route_turnarounds.py en docs/) de los assets
-    pedidos. Si un asset aparece en varias carpetas se usa la que cubre más assets de la
-    corrida (todos con la misma detección); con un solo asset, su carpeta docs/rutas_<cliente>_<asset>."""
+    """Viajes base→base (viajes.csv de app.route_trips) de los assets pedidos, de las corridas
+    versionadas en docs/*/ y de las calculadas en la app (data/viajes/*/). Si un asset aparece
+    en varias carpetas se usa la que cubre más assets de la corrida (todos con la misma
+    detección); con un empate, la carpeta propia del asset (rutas_<cliente>_<asset> o
+    asset_<cliente>_<asset>) y luego docs/ antes que data/. Las carpetas usadas quedan en
+    attrs["fuentes"]."""
     tables = []
-    for path in (ROOT / "docs").glob("*/viajes.csv"):
-        trips = pd.read_csv(path)
-        trips = trips[(trips["clientId"] == client_id) & trips["assetId"].isin(asset_ids)]
-        own = path.parent.name.startswith(f"rutas_{client_id}_")
-        tables.append((-trips["assetId"].nunique(), not own, str(path), trips))
-    found, done = [], set()
-    for *_, trips in sorted(tables, key=lambda t: t[:3]):
+    for rank, root in enumerate((ROOT / "docs", ROOT / "data" / "viajes")):
+        for path in root.glob("*/viajes.csv"):
+            trips = pd.read_csv(path)
+            trips = trips[(trips["clientId"] == client_id) & trips["assetId"].isin(asset_ids)]
+            own = path.parent.name.startswith((f"rutas_{client_id}_", f"asset_{client_id}_"))
+            tables.append((-trips["assetId"].nunique(), not own, rank, str(path), trips))
+    found, sources, done = [], [], set()
+    for *key, trips in sorted(tables, key=lambda t: t[:4]):
         sel = trips[~trips["assetId"].isin(done)]
         if len(sel):
             found.append(sel)
+            sources.append(str(Path(key[3]).parent.relative_to(ROOT)))
             done.update(sel["assetId"].unique())
-    return pd.concat(found, ignore_index=True) if found else None
+    if not found:
+        return None
+    out = pd.concat(found, ignore_index=True)
+    out.attrs["fuentes"] = sources
+    return out
 
 
 def run_crossings(con: duckdb.DuckDBPyConnection, tipo: str = "casetas", client_id: int | None = None,
@@ -753,6 +762,7 @@ def run_crossings(con: duckdb.DuckDBPyConnection, tipo: str = "casetas", client_
                   max_assets: int | None = None, trips: pd.DataFrame | None = None,
                   road_tree=None, log=print) -> dict | None:
     """Cruces de una pareja/varios assets o de una plaza. Devuelve None si no hay cruces."""
+    trip_sources = trips.attrs.get("fuentes", []) if trips is not None else []
     plazas, elements = load_catalog(tipo)
     if road_tree is None:
         road_tree = build_road_tree(con)
@@ -839,7 +849,7 @@ def run_crossings(con: duckdb.DuckDBPyConnection, tipo: str = "casetas", client_
                         .dt.tz_convert(LOCAL_TZ).dt.strftime("%Y-%m-%d %H:%M:%S"))
         vis = plazas[["plaza_id", "name"]].merge(vis, on="plaza_id")
     return {"label": label, "tipo": tipo, "cruces": ev, "visitas": vis, "viajes": trip_rows,
-            "plazas": plazas, "elements": elements}
+            "viajes_fuente": trip_sources, "plazas": plazas, "elements": elements}
 
 
 def write_outputs(result: dict, out: Path | None = None) -> Path:
@@ -856,4 +866,6 @@ def write_outputs(result: dict, out: Path | None = None) -> Path:
     if ev["assetId"].nunique() > 1:
         compare_assets(ev).to_csv(out / "comparacion_assets.csv", index=False)
     summarize(ev, result["plazas"]).to_csv(out / "resumen_plaza_sentido.csv", index=False)
+    (out / "meta.json").write_text(json.dumps({"viajes_fuente": result["viajes_fuente"]}, ensure_ascii=False),
+                                   encoding="utf-8")
     return out

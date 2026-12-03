@@ -11,7 +11,8 @@ Modos:
   --plaza-id P [--max-assets N] todos los vehículos que pasaron por una plaza
 
 Con --viajes (viajes.csv de detect_route_turnarounds.py) cada cruce se liga a su
-viaje base→base; sin --viajes se buscan los viajes de los assets en docs/*/viajes.csv.
+viaje base→base; sin --viajes se buscan los viajes de los assets en docs/*/viajes.csv
+y data/viajes/*/viajes.csv (app.toll_crossings.find_trips).
 """
 from __future__ import annotations
 
@@ -41,7 +42,7 @@ def main() -> None:
     parser.add_argument("--max-assets", type=int, default=None,
                         help="modo --plaza-id: limitar a los N assets con más posiciones junto a la plaza")
     parser.add_argument("--viajes", type=Path, default=None,
-                        help="viajes.csv de detect_route_turnarounds.py (por omisión, los de docs/*/viajes.csv)")
+                        help="viajes.csv de detect_route_turnarounds.py (por omisión, se buscan en docs/ y data/viajes/)")
     args = parser.parse_args()
     if args.plaza_id is None and (args.client_id is None or args.asset_id is None):
         parser.error("usa --plaza-id o --client-id junto con --asset-id")
@@ -49,6 +50,7 @@ def main() -> None:
     trips = None
     if args.viajes is not None:
         trips = pd.read_csv(args.viajes)
+        trips.attrs["fuentes"] = [str(args.viajes)]
     elif args.plaza_id is None:
         trips = find_trips(args.client_id, args.asset_id)
 
@@ -59,6 +61,8 @@ def main() -> None:
         print("Sin cruces detectados.")
         return
     out = write_outputs(result)
+    if result["viajes_fuente"]:
+        print(f"  viajes tomados de: {', '.join(result['viajes_fuente'])}")
     ev = write_delays(out)
     print(f"  {len(result['cruces'])} cruces en {result['cruces']['plaza_id'].nunique()} plazas -> {out}")
     print("  severidad caso 3:", ev["severidad"].value_counts().to_dict())

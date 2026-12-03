@@ -9,6 +9,7 @@ CSV, de modo que lo calculado por línea de comandos también aparece en la app.
 """
 from __future__ import annotations
 
+import json
 import logging
 import re
 import threading
@@ -115,6 +116,8 @@ def get_result(label: str) -> dict:
         path = folder / name
         return pd.read_csv(path) if path.exists() and path.stat().st_size > 1 else None
 
+    meta_path = folder / "meta.json"
+    meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.exists() else {}
     delays = opt("caso3_demoras.csv")
     if delays is None:
         delays = write_delays(folder)
@@ -152,6 +155,7 @@ def get_result(label: str) -> dict:
         "demoras": _records(alerts.sort_values("exceso_s", ascending=False)),
         "recurrencia": _records(recurrence),
         "has_map": (folder / "mapa_cruces.html").exists(),
+        "viajes_fuente": meta.get("viajes_fuente"),
     }
 
 
